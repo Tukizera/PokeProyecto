@@ -10,6 +10,8 @@ import { VGC_ITEMS, ALL_TYPES_FOR_TERA } from '@/data/vgcItems'
 import type { TeamSlot, StatKey, EVSpread } from '@/types/pokemon'
 import { STAT_KEYS } from '@/types/pokemon'
 import { parseShowdownTeam, scaleEvsToChampions } from '@/utils/showdownParser'
+import { FEATURED_TEAMS, type FeaturedTeam } from '@/data/featuredTeams'
+import { DEFAULT_SETS, getDefaultSet, type DefaultSet } from '@/data/defaultSets'
 
 // ─── Nature data ────────────────────────────────────────────────────────────
 
@@ -684,7 +686,11 @@ function SlotCard({ slot, index, isActive, onClick }: {
 
 // ─── Pokemon picker ──────────────────────────────────────────────────────────
 
-function PokemonPicker({ onSelect, regulationId }: { onSelect: (id: number, name: string) => void; regulationId: string }) {
+function PokemonPicker({ onSelect, onSelectDefault, regulationId }: {
+  onSelect: (id: number, name: string) => void
+  onSelectDefault?: (id: number, name: string, set: DefaultSet) => void
+  regulationId: string
+}) {
   const [search, setSearch] = useState('')
   const regulation = REGULATIONS.find(r => r.id === regulationId)!
   const { data: entries = [], isLoading } = useQuery({
@@ -725,20 +731,38 @@ function PokemonPicker({ onSelect, regulationId }: { onSelect: (id: number, name
         onChange={e => setSearch(e.target.value)}
         className="w-full bg-bg-card border border-surface-border rounded-xl px-3 py-2 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50 mb-3 shrink-0"
       />
+      {onSelectDefault && (
+        <p className="text-[10px] text-text-muted mb-1.5 shrink-0">
+          Clic → solo Pokémon · <span className="text-yellow-400 font-semibold">⚡</span> → Pokémon + set por defecto
+        </p>
+      )}
       {isLoading ? (
         <div className="text-center py-8 text-text-muted text-sm">Cargando...</div>
       ) : (
         <div className="overflow-y-auto flex-1 grid grid-cols-4 gap-1.5">
-          {filtered.slice(0, 160).map(entry => (
-            <button
-              key={entry.nationalId}
-              onClick={() => onSelect(entry.nationalId, entry.name)}
-              className="flex flex-col items-center gap-0.5 p-1.5 rounded-xl hover:bg-surface-hover transition-colors"
-            >
-              <img src={getSpriteUrl(entry.nationalId)} alt={entry.name} className="w-10 h-10 object-contain" />
-              <span className="text-[9px] text-text-secondary text-center leading-tight">{formatPokemonName(entry.name)}</span>
-            </button>
-          ))}
+          {filtered.slice(0, 160).map(entry => {
+            const defaultSet = getDefaultSet(entry.name)
+            return (
+              <div key={entry.nationalId} className="relative group">
+                <button
+                  onClick={() => onSelect(entry.nationalId, entry.name)}
+                  className="w-full flex flex-col items-center gap-0.5 p-1.5 rounded-xl hover:bg-surface-hover transition-colors"
+                >
+                  <img src={getSpriteUrl(entry.nationalId)} alt={entry.name} className="w-10 h-10 object-contain" />
+                  <span className="text-[9px] text-text-secondary text-center leading-tight">{formatPokemonName(entry.name)}</span>
+                </button>
+                {defaultSet && onSelectDefault && (
+                  <button
+                    onClick={e => { e.stopPropagation(); onSelectDefault(entry.nationalId, entry.name, defaultSet) }}
+                    title={`Set por defecto: ${defaultSet.label}`}
+                    className="absolute top-0.5 right-0.5 w-5 h-5 bg-yellow-500 hover:bg-yellow-400 rounded-full text-[10px] flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all shadow-md z-10 leading-none"
+                  >
+                    ⚡
+                  </button>
+                )}
+              </div>
+            )
+          })}
         </div>
       )}
     </div>
@@ -1034,6 +1058,152 @@ function ImportPanel({ setTeamSlot, onDone }: {
   )
 }
 
+// ─── Featured Teams (torneos reales) ─────────────────────────────────────────
+
+function FeaturedSprite({ slug }: { slug: string }) {
+  const { data: pokemon } = useQuery({
+    queryKey: ['pokemon', slug],
+    queryFn: () => fetchPokemon(slug),
+    staleTime: Infinity,
+    retry: 1,
+  })
+  if (!pokemon) {
+    return <div className="w-8 h-8 rounded-full bg-surface-DEFAULT animate-pulse shrink-0" />
+  }
+  return (
+    <img
+      src={getSpriteUrl(pokemon.id)}
+      alt={slug}
+      className="w-8 h-8 object-contain shrink-0"
+      onError={e => { (e.target as HTMLImageElement).style.opacity = '0.3' }}
+    />
+  )
+}
+
+const ARCHETYPE_COLORS: Record<string, string> = {
+  Sun: '#f97316', Rain: '#3b82f6', Sand: '#a16207', Snow: '#93c5fd',
+  'Trick Room': '#a855f7', Tailwind: '#06b6d4', Offense: '#ef4444',
+  Balance: '#10b981', Hybrid: '#8b5cf6',
+}
+
+type LoadStatus = 'idle' | 'loading' | 'done' | 'error'
+
+function FeaturedTeamsPanel({ mode, onLoad }: { mode: 'own' | 'rival'; onLoad: () => void }) {
+  const { setTeamSlot, setRivalTeamSlot } = useAppStore()
+  const setSlot = mode === 'own' ? setTeamSlot : setRivalTeamSlot
+
+  const [filter, setFilter] = useState('')
+  const [loadingId, setLoadingId] = useState<string | null>(null)
+  const [loadedId, setLoadedId] = useState<string | null>(null)
+
+  const filtered = FEATURED_TEAMS.filter(t => {
+    if (!filter) return true
+    const q = filter.toLowerCase()
+    return (
+      t.player.toLowerCase().includes(q) ||
+      t.handle.toLowerCase().includes(q) ||
+      t.archetype.toLowerCase().includes(q) ||
+      t.pokemon.some(p => p.includes(q))
+    )
+  })
+
+  async function handleLoad(team: FeaturedTeam) {
+    setLoadingId(team.id)
+    const results = await Promise.allSettled(team.pokemon.map(slug => fetchPokemon(slug)))
+    results.forEach((result, i) => {
+      if (result.status === 'fulfilled') {
+        const pk = result.value
+        setSlot(i, {
+          pokemonId: pk.id,
+          pokemonName: pk.name,
+          moves: ['', '', '', ''],
+          ability: pk.abilities[0]?.ability.name ?? '',
+          item: '',
+          nature: 'hardy',
+          teraType: '',
+          evs: { hp: 0, attack: 0, defense: 0, 'special-attack': 0, 'special-defense': 0, speed: 0 },
+        })
+      }
+    })
+    setLoadingId(null)
+    setLoadedId(team.id)
+    setTimeout(onLoad, 600)
+  }
+
+  return (
+    <div className="flex flex-col h-full overflow-hidden p-4">
+      <div className="shrink-0 mb-3">
+        <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-1">
+          Equipos Destacados · Reg M-A · Victory Road + Pikalytics
+        </p>
+        <p className="text-xs text-text-muted mb-3">
+          Equipos reales de torneo. Se cargan sin sets — usá ⚡ en el selector de Pokémon para aplicar el set por defecto.
+        </p>
+        <input
+          type="text"
+          placeholder="Buscar jugador, arquetipo o Pokémon..."
+          value={filter}
+          onChange={e => setFilter(e.target.value)}
+          className="w-full bg-bg-card border border-surface-border rounded-lg px-3 py-1.5 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50"
+        />
+      </div>
+
+      <div className="flex-1 overflow-y-auto space-y-2">
+        {filtered.length === 0 && (
+          <p className="text-center text-text-muted text-sm py-10">Sin resultados</p>
+        )}
+        {filtered.map(team => {
+          const archetypeKey = team.archetype.split(' / ')[0]
+          const color = ARCHETYPE_COLORS[archetypeKey] ?? '#888'
+          const isLoading = loadingId === team.id
+          const isDone = loadedId === team.id
+
+          return (
+            <div
+              key={team.id}
+              className="flex items-center gap-3 p-3 bg-bg-card border border-surface-border rounded-xl hover:border-accent/30 transition-colors"
+            >
+              {/* Sprites */}
+              <div className="flex gap-0.5 shrink-0">
+                {team.pokemon.map((slug, i) => (
+                  <FeaturedSprite key={i} slug={slug} />
+                ))}
+              </div>
+
+              {/* Info */}
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-sm font-semibold text-text-primary truncate">{team.player}</span>
+                  <span
+                    className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
+                    style={{ backgroundColor: `${color}22`, color, border: `1px solid ${color}44` }}
+                  >
+                    {team.archetype}
+                  </span>
+                </div>
+                <p className="text-[10px] text-text-muted truncate">{team.countryFlag} {team.handle} · {team.source}</p>
+              </div>
+
+              {/* Load button */}
+              <button
+                onClick={() => handleLoad(team)}
+                disabled={loadingId !== null}
+                className={`text-xs px-2.5 py-1 rounded-lg transition-colors font-semibold shrink-0 ${
+                  isDone
+                    ? 'bg-green-500/15 text-green-400'
+                    : 'bg-accent/15 text-accent hover:bg-accent/25 disabled:opacity-40'
+                }`}
+              >
+                {isLoading ? '…' : isDone ? '✓' : 'Cargar'}
+              </button>
+            </div>
+          )
+        })}
+      </div>
+    </div>
+  )
+}
+
 // ─── Main Page ────────────────────────────────────────────────────────────────
 
 export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
@@ -1045,16 +1215,50 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
   const setActiveTeamSlot = mode === 'own' ? store.setActiveTeamSlot : store.setActiveRivalTeamSlot
   const { selectedRegulationId } = store
   const [picking, setPicking] = useState(false)
-  const [rightTab, setRightTab] = useState<'edit' | 'coverage' | 'saved' | 'import'>('edit')
+  const [rightTab, setRightTab] = useState<'edit' | 'coverage' | 'saved' | 'import' | 'featured'>('edit')
 
   function handleSelectPokemon(id: number, name: string) {
     setTeamSlot(activeTeamSlot, { ...team[activeTeamSlot], pokemonId: id, pokemonName: name })
     setPicking(false)
   }
 
+  function handleSelectWithDefault(id: number, name: string, defaultSet: DefaultSet) {
+    setTeamSlot(activeTeamSlot, {
+      pokemonId: id,
+      pokemonName: name,
+      moves: defaultSet.moves,
+      ability: defaultSet.ability,
+      item: defaultSet.item,
+      nature: defaultSet.nature,
+      teraType: defaultSet.teraType,
+      evs: defaultSet.evs,
+    })
+    setPicking(false)
+  }
+
   function handleRemoveSlot(index: number) {
     setTeamSlot(index, emptySlot())
   }
+
+  const [applyFeedback, setApplyFeedback] = useState<number | null>(null)
+
+  function handleApplyAllDefaultSets() {
+    let count = 0
+    team.forEach((slot, i) => {
+      if (!slot.pokemonId || !slot.pokemonName) return
+      const ds = getDefaultSet(slot.pokemonName)
+      if (!ds) return
+      setTeamSlot(i, { ...slot, moves: ds.moves, ability: ds.ability, item: ds.item, nature: ds.nature, teraType: ds.teraType, evs: ds.evs })
+      count++
+    })
+    setApplyFeedback(count)
+    setTimeout(() => setApplyFeedback(null), 2500)
+  }
+
+  const availableDefaultSets = useMemo(
+    () => team.filter(s => s.pokemonId && s.pokemonName && getDefaultSet(s.pokemonName)).length,
+    [team]
+  )
 
   const currentSlot = team[activeTeamSlot]
 
@@ -1068,6 +1272,16 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
           <p className="text-xs text-text-muted">VGC · 6 Pokémon · EVs + Movimientos + Objetos</p>
         </div>
         <div className="flex items-center gap-2">
+          <button
+            onClick={() => setRightTab(rightTab === 'featured' ? 'edit' : 'featured')}
+            className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${
+              rightTab === 'featured'
+                ? 'bg-yellow-500/20 border-yellow-500/40 text-yellow-400'
+                : 'border-surface-border text-text-secondary hover:text-text-primary'
+            }`}
+          >
+            🏆 Top Equipos
+          </button>
           <button
             onClick={() => setRightTab(rightTab === 'import' ? 'edit' : 'import')}
             className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${
@@ -1135,11 +1349,32 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
               </button>
             </div>
           )}
+
+          {availableDefaultSets > 0 && (
+            <div className="flex flex-col gap-1">
+              <button
+                onClick={handleApplyAllDefaultSets}
+                className="w-full text-xs bg-yellow-500/10 hover:bg-yellow-500/20 border border-yellow-500/25 rounded-lg py-2 transition-colors text-yellow-400 font-semibold"
+              >
+                ⚡ Sets por defecto ({availableDefaultSets}/{team.filter(s => s.pokemonId).length})
+              </button>
+              {applyFeedback !== null && (
+                <p className="text-center text-[10px] text-yellow-400">
+                  ✓ {applyFeedback} set{applyFeedback !== 1 ? 's' : ''} aplicado{applyFeedback !== 1 ? 's' : ''}
+                </p>
+              )}
+            </div>
+          )}
         </div>
 
         {/* Right: editor, coverage or saved teams */}
         <div className="flex-1 overflow-hidden flex flex-col">
-          {rightTab === 'import' ? (
+          {rightTab === 'featured' ? (
+            <FeaturedTeamsPanel
+              mode={mode}
+              onLoad={() => setRightTab('edit')}
+            />
+          ) : rightTab === 'import' ? (
             <ImportPanel
               setTeamSlot={setTeamSlot}
               onDone={() => setRightTab('edit')}
@@ -1156,7 +1391,11 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
             </div>
           ) : picking || !currentSlot.pokemonId ? (
             <div className="flex-1 p-4 overflow-hidden flex flex-col">
-              <PokemonPicker onSelect={handleSelectPokemon} regulationId={selectedRegulationId} />
+              <PokemonPicker
+                onSelect={handleSelectPokemon}
+                onSelectDefault={handleSelectWithDefault}
+                regulationId={selectedRegulationId}
+              />
             </div>
           ) : (
             <SlotEditor slot={currentSlot} slotIndex={activeTeamSlot} setTeamSlot={setTeamSlot} />

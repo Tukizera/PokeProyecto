@@ -5,6 +5,22 @@ export interface VGCItem {
 }
 
 export const VGC_ITEMS: VGCItem[] = [
+  // Mega Stones
+  { slug: 'charizardite-y',  name: 'Charizardite Y',   category: 'Mega Stone' },
+  { slug: 'charizardite-x',  name: 'Charizardite X',   category: 'Mega Stone' },
+  { slug: 'venusaurite',     name: 'Venusaurite',       category: 'Mega Stone' },
+  { slug: 'blastoisinite',   name: 'Blastoisinite',     category: 'Mega Stone' },
+  { slug: 'tyranitarite',    name: 'Tyranitarite',      category: 'Mega Stone' },
+  { slug: 'aerodactylite',   name: 'Aerodactylite',     category: 'Mega Stone' },
+  { slug: 'kangaskhanite',   name: 'Kangaskhanite',     category: 'Mega Stone' },
+  { slug: 'scizorite',       name: 'Scizorite',         category: 'Mega Stone' },
+  { slug: 'gengarite',       name: 'Gengarite',         category: 'Mega Stone' },
+  { slug: 'froslassite',     name: 'Froslassite',       category: 'Mega Stone' },
+  { slug: 'floettite',       name: 'Floettite',         category: 'Mega Stone' },
+  { slug: 'meganiumite',     name: 'Meganiumite',       category: 'Mega Stone' },
+  { slug: 'beedrillite',     name: 'Beedrillite',       category: 'Mega Stone' },
+  { slug: 'pidgeotite',      name: 'Pidgeotite',        category: 'Mega Stone' },
+  { slug: 'alakazite',       name: 'Alakazite',         category: 'Mega Stone' },
   // Choice
   { slug: 'choice-band',      name: 'Choice Band',      category: 'Choice' },
   { slug: 'choice-scarf',     name: 'Choice Scarf',     category: 'Choice' },
@@ -21,6 +37,7 @@ export const VGC_ITEMS: VGCItem[] = [
   { slug: 'eviolite',         name: 'Eviolite',         category: 'Defensive' },
   { slug: 'air-balloon',      name: 'Air Balloon',      category: 'Defensive' },
   // Utility
+  { slug: 'white-herb',       name: 'White Herb',       category: 'Utility' },
   { slug: 'mental-herb',      name: 'Mental Herb',      category: 'Utility' },
   { slug: 'safety-goggles',   name: 'Safety Goggles',   category: 'Utility' },
   { slug: 'clear-amulet',     name: 'Clear Amulet',     category: 'Utility' },
