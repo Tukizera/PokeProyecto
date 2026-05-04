@@ -1,0 +1,26 @@
+# Dependencies
+node_modules/
+
+# Electron binaries
+prodex-desktop/node_modules/electron/dist/
+
+# Build output
+out/
+dist/
+release/
+
+# Logs
+*.log
+npm-debug.log*
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Env
+.env
+.env.local
+
+# Editor
+.vscode/
+.idea/
