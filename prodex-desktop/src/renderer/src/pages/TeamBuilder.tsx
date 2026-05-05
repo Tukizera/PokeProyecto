@@ -2,7 +2,7 @@ import { useState, useMemo } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useAppStore, emptySlot } from '@/store/appStore'
 import type { SavedTeam } from '@/store/appStore'
-import { fetchPokemon, fetchMove, formatPokemonName, getArtworkUrl, getSpriteUrl, fetchPokedex, fetchPokedexByIds } from '@/api/pokeapi'
+import { fetchPokemon, fetchPokemonWithFallbacks, fetchMove, formatPokemonName, normalizePokemonSlug, getArtworkUrl, getSpriteUrl, fetchPokedex, fetchPokedexByIds } from '@/api/pokeapi'
 import { TypeBadge } from '@/components/ui/TypeBadge'
 import { TYPE_CHART, ALL_TYPES, TYPE_COLORS, STAT_COLORS, STAT_NAMES } from '@/data/typeColors'
 import { REGULATIONS } from '@/data/regulations'
@@ -12,6 +12,7 @@ import { STAT_KEYS } from '@/types/pokemon'
 import { parseShowdownTeam, scaleEvsToChampions } from '@/utils/showdownParser'
 import { FEATURED_TEAMS, type FeaturedTeam } from '@/data/featuredTeams'
 import { DEFAULT_SETS, getDefaultSet, type DefaultSet } from '@/data/defaultSets'
+import { usePokemonBuilds, useTournamentTeams, useChampionsStats, buildsByType, getBaseStat, type PokemonBuild, type DbDefaultSet } from '@/api/pokedb'
 
 // ─── Nature data ────────────────────────────────────────────────────────────
 
@@ -80,9 +81,10 @@ function MoveBadge({ moveName }: { moveName: string }) {
 }
 
 function MovePicker({
-  pokemonId, currentMoves, onSelect, onClose,
+  pokemonId, pokemonName, regulation, currentMoves, onSelect, onClose,
 }: {
-  pokemonId: number; currentMoves: string[]; onSelect: (move: string) => void; onClose: () => void
+  pokemonId: number; pokemonName: string; regulation: string
+  currentMoves: string[]; onSelect: (move: string) => void; onClose: () => void
 }) {
   const [search, setSearch] = useState('')
 
@@ -91,6 +93,10 @@ function MovePicker({
     queryFn: () => fetchPokemon(pokemonId),
     staleTime: Infinity,
   })
+
+  const { data: builds = [] } = usePokemonBuilds(pokemonName, regulation)
+  const metaMoves = buildsByType(builds, 'move')
+  const metaMap = new Map(metaMoves.map(m => [m.value, m.pct]))
 
   const svMoves = useMemo(() => {
     if (!pokemon) return []
@@ -103,26 +109,38 @@ function MovePicker({
         result.push(m.move.name)
       }
     }
-    // Fallback: all moves if no SV entries found
     if (result.length === 0) {
       for (const m of pokemon.moves) {
         if (!seen.has(m.move.name)) { seen.add(m.move.name); result.push(m.move.name) }
       }
     }
-    return result.sort()
+    return result
   }, [pokemon])
 
-  const filtered = useMemo(() => {
-    if (!search) return svMoves
-    const q = search.toLowerCase()
-    return svMoves.filter(m => m.includes(q) || formatPokemonName(m).toLowerCase().includes(q))
-  }, [svMoves, search])
+  const svMoveSet = new Set(svMoves)
+
+  // Meta moves that exist in this pokemon's move pool, sorted by usage
+  const topMeta = metaMoves.filter(m => svMoveSet.has(m.value) || svMoveSet.size === 0)
+  const topMetaNames = new Set(topMeta.map(m => m.value))
+
+  // Remaining SV moves not in meta, sorted alphabetically
+  const otherMoves = svMoves.filter(m => !topMetaNames.has(m)).sort()
+
+  const q = search.toLowerCase()
+  const filteredMeta = search
+    ? topMeta.filter(m => m.value.includes(q) || formatPokemonName(m.value).toLowerCase().includes(q))
+    : topMeta
+  const filteredOther = search
+    ? otherMoves.filter(m => m.includes(q) || formatPokemonName(m).toLowerCase().includes(q))
+    : otherMoves
+
+  const totalShown = svMoves.length
 
   return (
     <div className="flex flex-col h-full">
       <div className="flex items-center justify-between mb-2 shrink-0">
         <span className="text-xs font-semibold text-text-primary">
-          Seleccionar movimiento · {svMoves.length} disponibles
+          Seleccionar movimiento · {totalShown} disponibles
         </span>
         <button onClick={onClose} className="text-text-muted hover:text-text-primary text-lg leading-none">×</button>
       </div>
@@ -135,18 +153,39 @@ function MovePicker({
         className="w-full bg-bg-card border border-surface-border rounded-lg px-3 py-1.5 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50 mb-2 shrink-0"
       />
       <div className="flex-1 overflow-y-auto space-y-0.5">
-        {filtered.slice(0, 80).map(moveName => {
+        {/* Meta moves section */}
+        {filteredMeta.length > 0 && (
+          <>
+            {!search && (
+              <p className="text-[9px] font-bold uppercase tracking-widest text-accent/70 px-2 pt-1 pb-0.5">
+                Top Meta ({filteredMeta.length})
+              </p>
+            )}
+            {filteredMeta.map(({ value, pct }) => {
+              const already = currentMoves.includes(value)
+              return (
+                <MoveRow key={value} moveName={value} already={already} metaPct={pct}
+                  onSelect={() => !already && onSelect(value)} />
+              )
+            })}
+            {!search && filteredOther.length > 0 && (
+              <div className="border-t border-surface-border/50 mt-1 mb-0.5 pt-0.5">
+                <p className="text-[9px] font-bold uppercase tracking-widest text-text-muted px-2 pb-0.5">
+                  Otros movimientos
+                </p>
+              </div>
+            )}
+          </>
+        )}
+        {/* Other SV moves */}
+        {filteredOther.slice(0, 80).map(moveName => {
           const already = currentMoves.includes(moveName)
           return (
-            <MoveRow
-              key={moveName}
-              moveName={moveName}
-              already={already}
-              onSelect={() => !already && onSelect(moveName)}
-            />
+            <MoveRow key={moveName} moveName={moveName} already={already}
+              onSelect={() => !already && onSelect(moveName)} />
           )
         })}
-        {filtered.length === 0 && (
+        {filteredMeta.length === 0 && filteredOther.length === 0 && (
           <p className="text-center text-text-muted text-xs py-6">Sin resultados</p>
         )}
       </div>
@@ -154,7 +193,9 @@ function MovePicker({
   )
 }
 
-function MoveRow({ moveName, already, onSelect }: { moveName: string; already: boolean; onSelect: () => void }) {
+function MoveRow({ moveName, already, onSelect, metaPct }: {
+  moveName: string; already: boolean; onSelect: () => void; metaPct?: number
+}) {
   const { data: move } = useQuery({
     queryKey: ['move', moveName],
     queryFn: () => fetchMove(moveName),
@@ -175,6 +216,12 @@ function MoveRow({ moveName, already, onSelect }: { moveName: string; already: b
       }`}
     >
       <span className="flex-1 font-medium text-text-primary">{formatPokemonName(moveName)}</span>
+      {metaPct !== undefined && (
+        <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
+          style={{ backgroundColor: 'rgba(124,106,255,0.18)', color: '#a78bfa' }}>
+          {metaPct.toFixed(0)}%
+        </span>
+      )}
       <span className="text-[10px]">{catIcon}</span>
       {move ? (
         <>
@@ -201,13 +248,15 @@ const NATURE_STAT_LABELS: Record<string, string> = {
   'special-attack': 'AtE', 'special-defense': 'DeE', speed: 'Vel',
 }
 
-function EVEditor({ slot, onChange }: { slot: TeamSlot; onChange: (updated: Partial<TeamSlot>) => void }) {
+function EVEditor({ slot, onChange, regulation }: { slot: TeamSlot; onChange: (updated: Partial<TeamSlot>) => void; regulation: string }) {
   const { data: pokemon, isLoading } = useQuery({
     queryKey: ['pokemon', slot.pokemonId],
     queryFn: () => fetchPokemon(slot.pokemonId!),
     staleTime: Infinity,
     enabled: !!slot.pokemonId,
   })
+
+  const { data: champStats } = useChampionsStats(slot.pokemonName || null, regulation)
 
   const nature = slot.nature || 'hardy'
   const safeEvs = slot.evs ?? { hp:0, attack:0, defense:0, 'special-attack':0, 'special-defense':0, speed:0 }
@@ -310,7 +359,7 @@ function EVEditor({ slot, onChange }: { slot: TeamSlot; onChange: (updated: Part
 
         <div className="space-y-1.5">
           {STAT_KEYS.map(stat => {
-            const base = pokemon?.stats.find(s => s.stat.name === stat)?.base_stat ?? 0
+            const base = getBaseStat(stat, champStats, pokemon)
             const ev   = safeEvs[stat]
             const natMod = getNatureMod(nature, stat)
             const final  = pokemon ? calcFinalStat(base, ev, natMod, stat === 'hp') : null
@@ -383,22 +432,46 @@ function EVEditor({ slot, onChange }: { slot: TeamSlot; onChange: (updated: Part
 
 // ─── Item / Ability Selector ──────────────────────────────────────────────────
 
-function ItemAbilityEditor({ slot, onChange }: { slot: TeamSlot; onChange: (updated: Partial<TeamSlot>) => void }) {
+function ItemAbilityEditor({ slot, regulation, onChange }: {
+  slot: TeamSlot; regulation: string; onChange: (updated: Partial<TeamSlot>) => void
+}) {
   const { data: pokemon } = useQuery({
     queryKey: ['pokemon', slot.pokemonId],
     queryFn: () => fetchPokemon(slot.pokemonId!),
     staleTime: Infinity,
     enabled: !!slot.pokemonId,
   })
+  const { data: builds = [] } = usePokemonBuilds(slot.pokemonName, regulation)
+  const metaItems = buildsByType(builds, 'item')
+  const metaItemMap = new Map(metaItems.map(m => [m.value, m.pct]))
+  const metaAbilities = buildsByType(builds, 'ability')
+  const metaAbilityMap = new Map(metaAbilities.map(m => [m.value, m.pct]))
+
   const [itemSearch, setItemSearch] = useState('')
 
-  const filteredItems = useMemo(() => {
-    if (!itemSearch) return VGC_ITEMS
-    const q = itemSearch.toLowerCase()
-    return VGC_ITEMS.filter(i => i.name.toLowerCase().includes(q) || i.slug.includes(q) || i.category.toLowerCase().includes(q))
-  }, [itemSearch])
+  // Items sorted: meta items on top, then VGC_ITEMS not in meta
+  const allItems = useMemo(() => {
+    const metaSlugs = new Set(metaItems.map(m => m.value))
+    const metaVgcItems = metaItems
+      .map(m => VGC_ITEMS.find(i => i.slug === m.value))
+      .filter(Boolean) as typeof VGC_ITEMS
+    const otherVgcItems = VGC_ITEMS.filter(i => !metaSlugs.has(i.slug))
+    return { metaVgcItems, otherVgcItems }
+  }, [builds])
 
-  const categories = [...new Set(filteredItems.map(i => i.category))]
+  const filteredMeta = useMemo(() => {
+    if (!itemSearch) return allItems.metaVgcItems
+    const q = itemSearch.toLowerCase()
+    return allItems.metaVgcItems.filter(i => i.name.toLowerCase().includes(q) || i.slug.includes(q))
+  }, [itemSearch, allItems])
+
+  const filteredOther = useMemo(() => {
+    if (!itemSearch) return allItems.otherVgcItems
+    const q = itemSearch.toLowerCase()
+    return allItems.otherVgcItems.filter(i => i.name.toLowerCase().includes(q) || i.slug.includes(q) || i.category.toLowerCase().includes(q))
+  }, [itemSearch, allItems])
+
+  const otherCategories = [...new Set(filteredOther.map(i => i.category))]
 
   return (
     <div className="space-y-5">
@@ -406,23 +479,32 @@ function ItemAbilityEditor({ slot, onChange }: { slot: TeamSlot; onChange: (upda
       <div>
         <label className="text-[10px] font-bold uppercase tracking-widest text-text-muted block mb-2">Habilidad</label>
         <div className="flex flex-col gap-1.5">
-          {pokemon?.abilities.map(a => (
-            <button
-              key={a.ability.name}
-              onClick={() => onChange({ ability: a.ability.name })}
-              className={`flex items-center gap-2 px-3 py-2 rounded-xl text-sm text-left transition-all ${
-                slot.ability === a.ability.name
-                  ? 'bg-accent/20 border border-accent/40 text-accent'
-                  : 'bg-bg-card border border-surface-border text-text-primary hover:border-accent/30'
-              }`}
-            >
-              <span className="flex-1 font-medium">{formatPokemonName(a.ability.name)}</span>
-              {a.is_hidden && (
-                <span className="text-[10px] bg-yellow-500/20 text-yellow-400 px-1.5 py-0.5 rounded-full">Oculta</span>
-              )}
-              {slot.ability === a.ability.name && <span className="text-accent">✓</span>}
-            </button>
-          ))}
+          {pokemon?.abilities.map(a => {
+            const metaPct = metaAbilityMap.get(a.ability.name)
+            return (
+              <button
+                key={a.ability.name}
+                onClick={() => onChange({ ability: a.ability.name })}
+                className={`flex items-center gap-2 px-3 py-2 rounded-xl text-sm text-left transition-all ${
+                  slot.ability === a.ability.name
+                    ? 'bg-accent/20 border border-accent/40 text-accent'
+                    : 'bg-bg-card border border-surface-border text-text-primary hover:border-accent/30'
+                }`}
+              >
+                <span className="flex-1 font-medium">{formatPokemonName(a.ability.name)}</span>
+                {metaPct !== undefined && (
+                  <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full"
+                    style={{ backgroundColor: 'rgba(124,106,255,0.18)', color: '#a78bfa' }}>
+                    {metaPct.toFixed(0)}%
+                  </span>
+                )}
+                {a.is_hidden && (
+                  <span className="text-[10px] bg-yellow-500/20 text-yellow-400 px-1.5 py-0.5 rounded-full">Oculta</span>
+                )}
+                {slot.ability === a.ability.name && <span className="text-accent">✓</span>}
+              </button>
+            )
+          })}
         </div>
       </div>
 
@@ -434,6 +516,12 @@ function ItemAbilityEditor({ slot, onChange }: { slot: TeamSlot; onChange: (upda
             <span className="text-sm font-semibold text-accent">
               {VGC_ITEMS.find(i => i.slug === slot.item)?.name ?? formatPokemonName(slot.item)}
             </span>
+            {metaItemMap.has(slot.item) && (
+              <span className="text-[9px] font-bold px-1.5 py-0.5 rounded-full"
+                style={{ backgroundColor: 'rgba(124,106,255,0.18)', color: '#a78bfa' }}>
+                {metaItemMap.get(slot.item)!.toFixed(0)}% meta
+              </span>
+            )}
             <button onClick={() => onChange({ item: '' })} className="text-text-muted hover:text-red-400 text-xs">Quitar</button>
           </div>
         )}
@@ -445,11 +533,40 @@ function ItemAbilityEditor({ slot, onChange }: { slot: TeamSlot; onChange: (upda
           className="w-full bg-bg-card border border-surface-border rounded-lg px-3 py-1.5 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50 mb-2"
         />
         <div className="max-h-64 overflow-y-auto space-y-2">
-          {categories.map(cat => (
+          {/* Meta items first */}
+          {filteredMeta.length > 0 && (
+            <div>
+              <p className="text-[9px] font-bold uppercase tracking-widest text-accent/70 mb-1 px-1">Top Meta</p>
+              <div className="flex flex-wrap gap-1">
+                {filteredMeta.map(item => {
+                  const pct = metaItemMap.get(item.slug)
+                  return (
+                    <button
+                      key={item.slug}
+                      onClick={() => onChange({ item: item.slug })}
+                      title={pct !== undefined ? `Usado en ${pct.toFixed(0)}% de builds` : ''}
+                      className={`text-xs px-2 py-1 rounded-lg transition-all flex items-center gap-1 ${
+                        slot.item === item.slug
+                          ? 'bg-accent text-white'
+                          : 'bg-accent/10 border border-accent/25 text-text-primary hover:bg-accent/20'
+                      }`}
+                    >
+                      {item.name}
+                      {pct !== undefined && slot.item !== item.slug && (
+                        <span className="text-[9px] opacity-70">{pct.toFixed(0)}%</span>
+                      )}
+                    </button>
+                  )
+                })}
+              </div>
+            </div>
+          )}
+          {/* Other items by category */}
+          {otherCategories.map(cat => (
             <div key={cat}>
               <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-1 px-1">{cat}</p>
               <div className="flex flex-wrap gap-1">
-                {filteredItems.filter(i => i.category === cat).map(item => (
+                {filteredOther.filter(i => i.category === cat).map(item => (
                   <button
                     key={item.slug}
                     onClick={() => onChange({ item: item.slug })}
@@ -471,15 +588,227 @@ function ItemAbilityEditor({ slot, onChange }: { slot: TeamSlot; onChange: (upda
   )
 }
 
+// ─── Meta Panel (DB builds, clickable to apply) ──────────────────────────────
+
+function MetaPanel({ slot, builds, regulation, onChange }: {
+  slot: TeamSlot
+  builds: PokemonBuild[]
+  regulation: string
+  onChange: (partial: Partial<TeamSlot>) => void
+}) {
+  const [applying, setApplying] = useState(false)
+  const topMoves     = buildsByType(builds, 'move').slice(0, 8)
+  const topItems     = buildsByType(builds, 'item').slice(0, 6)
+  const topAbilities = buildsByType(builds, 'ability').slice(0, 4)
+  const filledCount  = slot.moves.filter(Boolean).length
+  const slotsFull    = filledCount >= 4
+
+  function addMove(moveName: string) {
+    const moves = [...slot.moves] as [string, string, string, string]
+    if (moves.includes(moveName)) return
+    const emptyIdx = moves.findIndex(m => !m)
+    if (emptyIdx !== -1) {
+      moves[emptyIdx] = moveName
+    } else {
+      // All slots full → replace last slot so the click still does something visible
+      moves[3] = moveName
+    }
+    onChange({ moves })
+  }
+
+  function clearMoveAt(idx: number) {
+    const moves = [...slot.moves] as [string, string, string, string]
+    moves[idx] = ''
+    onChange({ moves })
+  }
+
+  async function applyFullSet() {
+    setApplying(true)
+    try {
+      const ds = await window.api.db.pokemonDefaultSet(slot.pokemonName ?? '', regulation)
+      if (!ds) return
+      onChange({
+        moves: ds.moves,
+        item: ds.item || slot.item,
+        ability: ds.ability || slot.ability,
+        teraType: ds.teraType || slot.teraType,
+      })
+    } finally {
+      setApplying(false)
+    }
+  }
+
+  if (!builds.length) {
+    return (
+      <div className="flex items-center justify-center h-full">
+        <p className="text-text-muted text-sm text-center px-4">Sin datos de meta en PokeDB para este Pokémon</p>
+      </div>
+    )
+  }
+
+  return (
+    <div className="space-y-4">
+      {/* Apply full set */}
+      <button
+        onClick={applyFullSet}
+        disabled={applying}
+        className="w-full py-2 rounded-xl bg-yellow-500/15 border border-yellow-500/30 text-yellow-400 text-sm font-semibold hover:bg-yellow-500/25 transition-colors disabled:opacity-50"
+      >
+        {applying ? 'Aplicando...' : '⚡ Aplicar set más usado'}
+      </button>
+
+      {/* Current moves bar — clear individual slots before adding from meta */}
+      <div>
+        <div className="flex items-center justify-between mb-1.5">
+          <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted">
+            Movimientos actuales · {filledCount}/4
+          </p>
+          {slotsFull && (
+            <span className="text-[9px] text-text-muted italic">Lleno → reemplaza el slot 4</span>
+          )}
+        </div>
+        <div className="grid grid-cols-2 gap-1.5">
+          {[0, 1, 2, 3].map(idx => {
+            const m = slot.moves[idx]
+            return (
+              <div
+                key={idx}
+                className={`flex items-center gap-1.5 px-2 py-1.5 rounded-lg border text-xs ${
+                  m
+                    ? 'bg-bg-card border-surface-border'
+                    : 'bg-bg-card/40 border-dashed border-surface-border/60'
+                }`}
+              >
+                <span className="w-3 text-center text-[9px] text-text-muted shrink-0">{idx + 1}</span>
+                <span className="flex-1 truncate">
+                  {m ? (
+                    <span className="text-text-primary">{formatPokemonName(m)}</span>
+                  ) : (
+                    <span className="text-text-muted italic">vacío</span>
+                  )}
+                </span>
+                {m && (
+                  <button
+                    onClick={() => clearMoveAt(idx)}
+                    className="text-text-muted hover:text-red-400 text-base leading-none w-4 h-4 flex items-center justify-center transition-colors"
+                    title="Quitar movimiento"
+                  >
+                    ×
+                  </button>
+                )}
+              </div>
+            )
+          })}
+        </div>
+      </div>
+
+      {/* Moves */}
+      {topMoves.length > 0 && (
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-2">
+            Movimientos más usados — clic para añadir
+          </p>
+          <div className="space-y-1">
+            {topMoves.map(b => {
+              const inSlot = slot.moves.includes(b.value)
+              const willReplace = !inSlot && slotsFull
+              return (
+                <button
+                  key={b.value}
+                  onClick={() => addMove(b.value)}
+                  disabled={inSlot}
+                  title={willReplace ? 'Reemplazará el slot 4' : ''}
+                  className={`w-full flex items-center gap-3 px-3 py-2 rounded-xl text-sm text-left transition-all ${
+                    inSlot
+                      ? 'bg-accent/10 border border-accent/30 text-accent cursor-default'
+                      : 'bg-bg-card border border-surface-border hover:border-accent/40 hover:bg-surface-hover cursor-pointer'
+                  }`}
+                >
+                  <span className="flex-1 font-medium">{formatPokemonName(b.value)}</span>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full"
+                    style={{ backgroundColor: 'rgba(124,106,255,0.18)', color: '#a78bfa' }}>
+                    {b.pct.toFixed(0)}%
+                  </span>
+                  {inSlot && <span className="text-accent text-xs">✓</span>}
+                  {willReplace && <span className="text-text-muted text-[10px]">↻ 4</span>}
+                  {!inSlot && !willReplace && <span className="text-text-muted text-xs">+</span>}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Items */}
+      {topItems.length > 0 && (
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-2">
+            Objetos más usados
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {topItems.map(b => {
+              const isSelected = slot.item === b.value
+              return (
+                <button
+                  key={b.value}
+                  onClick={() => onChange({ item: isSelected ? '' : b.value })}
+                  className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-xl border transition-all ${
+                    isSelected
+                      ? 'bg-accent/20 border-accent/40 text-accent'
+                      : 'bg-bg-card border-surface-border text-text-primary hover:border-accent/30 hover:bg-surface-hover'
+                  }`}
+                >
+                  <span>{formatPokemonName(b.value)}</span>
+                  <span className="opacity-60 text-[9px]">{b.pct.toFixed(0)}%</span>
+                  {isSelected && <span className="text-accent">✓</span>}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+
+      {/* Abilities */}
+      {topAbilities.length > 0 && (
+        <div>
+          <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-2">
+            Habilidades más usadas
+          </p>
+          <div className="flex flex-wrap gap-1.5">
+            {topAbilities.map(b => {
+              const isSelected = slot.ability === b.value
+              return (
+                <button
+                  key={b.value}
+                  onClick={() => onChange({ ability: b.value })}
+                  className={`flex items-center gap-1.5 text-xs px-2.5 py-1.5 rounded-xl border transition-all ${
+                    isSelected
+                      ? 'bg-accent/20 border-accent/40 text-accent'
+                      : 'bg-bg-card border-surface-border text-text-primary hover:border-accent/30 hover:bg-surface-hover'
+                  }`}
+                >
+                  <span>{formatPokemonName(b.value)}</span>
+                  <span className="opacity-60 text-[9px]">{b.pct.toFixed(0)}%</span>
+                  {isSelected && <span className="text-accent">✓</span>}
+                </button>
+              )
+            })}
+          </div>
+        </div>
+      )}
+    </div>
+  )
+}
+
 // ─── Slot Editor (right panel when slot is filled) ────────────────────────────
 
-type EditorTab = 'moves' | 'evs' | 'item'
+type EditorTab = 'moves' | 'evs' | 'item' | 'meta'
 
-function SlotEditor({ slot, slotIndex, setTeamSlot }: {
-  slot: TeamSlot; slotIndex: number; setTeamSlot: (index: number, slot: TeamSlot) => void
+function SlotEditor({ slot, slotIndex, regulation, setTeamSlot }: {
+  slot: TeamSlot; slotIndex: number; regulation: string; setTeamSlot: (index: number, slot: TeamSlot) => void
 }) {
   const [tab, setTab] = useState<EditorTab>('moves')
-  const [movePicking, setMovePicking] = useState<number | null>(null) // 0-3
+  const [movePicking, setMovePicking] = useState<number | null>(null)
 
   const { data: pokemon } = useQuery({
     queryKey: ['pokemon', slot.pokemonId],
@@ -487,6 +816,8 @@ function SlotEditor({ slot, slotIndex, setTeamSlot }: {
     staleTime: Infinity,
     enabled: !!slot.pokemonId,
   })
+
+  const { data: builds = [] } = usePokemonBuilds(slot.pokemonName, regulation)
 
   function update(partial: Partial<TeamSlot>) {
     setTeamSlot(slotIndex, { ...slot, ...partial })
@@ -506,8 +837,6 @@ function SlotEditor({ slot, slotIndex, setTeamSlot }: {
   }
 
   if (!pokemon) return <div className="flex items-center justify-center h-full"><div className="w-6 h-6 rounded-full border-2 border-accent border-t-transparent animate-spin" /></div>
-
-  const firstType = pokemon.types[0]?.type.name ?? 'normal'
 
   return (
     <div className="flex flex-col h-full overflow-hidden">
@@ -535,15 +864,23 @@ function SlotEditor({ slot, slotIndex, setTeamSlot }: {
 
       {/* Tabs */}
       <div className="flex border-b border-surface-border px-4 shrink-0">
-        {([['moves', 'Movimientos'], ['evs', 'EVs / Naturaleza'], ['item', 'Objeto / Hab.']] as [EditorTab, string][]).map(([t, label]) => (
+        {([
+          ['moves', 'Movimientos'],
+          ['meta', 'Meta DB'],
+          ['evs', 'EVs / Nat.'],
+          ['item', 'Objeto / Hab.'],
+        ] as [EditorTab, string][]).map(([t, label]) => (
           <button
             key={t}
             onClick={() => { setTab(t); setMovePicking(null) }}
-            className={`px-4 py-2.5 text-xs font-semibold border-b-2 transition-colors ${
+            className={`px-3 py-2.5 text-xs font-semibold border-b-2 transition-colors ${
               tab === t ? 'border-accent text-accent' : 'border-transparent text-text-secondary hover:text-text-primary'
             }`}
           >
             {label}
+            {t === 'meta' && builds.length > 0 && (
+              <span className="ml-1 text-[9px] bg-accent/20 text-accent px-1 py-0.5 rounded-full">DB</span>
+            )}
           </button>
         ))}
       </div>
@@ -554,6 +891,8 @@ function SlotEditor({ slot, slotIndex, setTeamSlot }: {
           movePicking !== null ? (
             <MovePicker
               pokemonId={slot.pokemonId!}
+              pokemonName={slot.pokemonName ?? pokemon.name}
+              regulation={regulation}
               currentMoves={slot.moves.filter(Boolean)}
               onSelect={m => setMove(movePicking, m)}
               onClose={() => setMovePicking(null)}
@@ -573,8 +912,9 @@ function SlotEditor({ slot, slotIndex, setTeamSlot }: {
             </div>
           )
         )}
-        {tab === 'evs' && <EVEditor slot={slot} onChange={update} />}
-        {tab === 'item' && <ItemAbilityEditor slot={slot} onChange={update} />}
+        {tab === 'meta' && <MetaPanel slot={slot} builds={builds} regulation={regulation} onChange={update} />}
+        {tab === 'evs' && <EVEditor slot={slot} onChange={update} regulation={regulation} />}
+        {tab === 'item' && <ItemAbilityEditor slot={slot} regulation={regulation} onChange={update} />}
       </div>
     </div>
   )
@@ -692,6 +1032,7 @@ function PokemonPicker({ onSelect, onSelectDefault, regulationId }: {
   regulationId: string
 }) {
   const [search, setSearch] = useState('')
+  const [loadingDefault, setLoadingDefault] = useState<number | null>(null)
   const regulation = REGULATIONS.find(r => r.id === regulationId)!
   const { data: entries = [], isLoading } = useQuery({
     queryKey: regulation.allowedNationalIds
@@ -751,13 +1092,30 @@ function PokemonPicker({ onSelect, onSelectDefault, regulationId }: {
                   <img src={getSpriteUrl(entry.nationalId)} alt={entry.name} className="w-10 h-10 object-contain" />
                   <span className="text-[9px] text-text-secondary text-center leading-tight">{formatPokemonName(entry.name)}</span>
                 </button>
-                {defaultSet && onSelectDefault && (
+                {onSelectDefault && (
                   <button
-                    onClick={e => { e.stopPropagation(); onSelectDefault(entry.nationalId, entry.name, defaultSet) }}
-                    title={`Set por defecto: ${defaultSet.label}`}
+                    onClick={async e => {
+                      e.stopPropagation()
+                      setLoadingDefault(entry.nationalId)
+                      try {
+                        // Try DB first
+                        const dbSet = await window.api.db.pokemonDefaultSet(entry.name, regulationId)
+                        if (dbSet) {
+                          onSelectDefault(entry.nationalId, entry.name, { ...dbSet, label: 'DB' })
+                        } else {
+                          // Fallback to hardcoded
+                          const fallback = getDefaultSet(entry.name)
+                          if (fallback) onSelectDefault(entry.nationalId, entry.name, fallback)
+                          else onSelect(entry.nationalId, entry.name)
+                        }
+                      } finally {
+                        setLoadingDefault(null)
+                      }
+                    }}
+                    title="Aplicar set más usado (PokeDB)"
                     className="absolute top-0.5 right-0.5 w-5 h-5 bg-yellow-500 hover:bg-yellow-400 rounded-full text-[10px] flex items-center justify-center opacity-0 group-hover:opacity-100 transition-all shadow-md z-10 leading-none"
                   >
-                    ⚡
+                    {loadingDefault === entry.nationalId ? '…' : '⚡'}
                   </button>
                 )}
               </div>
@@ -981,7 +1339,7 @@ function ImportPanel({ setTeamSlot, onDone }: {
 
       slots[i] = {
         pokemonId: pokemon.id,
-        pokemonName: pokemon.name,
+        pokemonName: normalizePokemonSlug(pokemon.name),
         moves: p.moves,
         evs: scaledEvs,
         nature: p.nature || 'hardy',
@@ -1061,19 +1419,30 @@ function ImportPanel({ setTeamSlot, onDone }: {
 // ─── Featured Teams (torneos reales) ─────────────────────────────────────────
 
 function FeaturedSprite({ slug }: { slug: string }) {
-  const { data: pokemon } = useQuery({
-    queryKey: ['pokemon', slug],
-    queryFn: () => fetchPokemon(slug),
+  const { data: pokemon, isError, isPending } = useQuery({
+    queryKey: ['pokemon-fb', slug],
+    queryFn: () => fetchPokemonWithFallbacks(slug),
     staleTime: Infinity,
-    retry: 1,
+    retry: false,
   })
-  if (!pokemon) {
+  if (isError) {
+    return (
+      <div
+        title={slug}
+        className="w-8 h-8 rounded-full bg-surface-DEFAULT/40 border border-surface-border/60 flex items-center justify-center text-[9px] font-bold text-text-muted shrink-0"
+      >
+        ?
+      </div>
+    )
+  }
+  if (isPending || !pokemon) {
     return <div className="w-8 h-8 rounded-full bg-surface-DEFAULT animate-pulse shrink-0" />
   }
   return (
     <img
       src={getSpriteUrl(pokemon.id)}
       alt={slug}
+      title={slug}
       className="w-8 h-8 object-contain shrink-0"
       onError={e => { (e.target as HTMLImageElement).style.opacity = '0.3' }}
     />
@@ -1088,60 +1457,154 @@ const ARCHETYPE_COLORS: Record<string, string> = {
 
 type LoadStatus = 'idle' | 'loading' | 'done' | 'error'
 
-function FeaturedTeamsPanel({ mode, onLoad }: { mode: 'own' | 'rival'; onLoad: () => void }) {
+function FeaturedTeamsPanel({ mode, regulation, onLoad }: { mode: 'own' | 'rival'; regulation: string; onLoad: () => void }) {
   const { setTeamSlot, setRivalTeamSlot } = useAppStore()
   const setSlot = mode === 'own' ? setTeamSlot : setRivalTeamSlot
 
   const [filter, setFilter] = useState('')
-  const [loadingId, setLoadingId] = useState<string | null>(null)
-  const [loadedId, setLoadedId] = useState<string | null>(null)
+  const [loadingId, setLoadingId] = useState<number | null>(null)
+  const [loadedId, setLoadedId] = useState<number | null>(null)
+  const [useDb, setUseDb] = useState(true)
 
-  const filtered = FEATURED_TEAMS.filter(t => {
+  const { data: dbTeams = [], isLoading: dbLoading } = useTournamentTeams(regulation, 80)
+
+  // Fallback to hardcoded FEATURED_TEAMS if DB is empty
+  const hasDbData = dbTeams.length > 0
+
+  const filteredDb = dbTeams.filter(t => {
     if (!filter) return true
     const q = filter.toLowerCase()
-    return (
-      t.player.toLowerCase().includes(q) ||
-      t.handle.toLowerCase().includes(q) ||
-      t.archetype.toLowerCase().includes(q) ||
-      t.pokemon.some(p => p.includes(q))
-    )
+    const names = t.slots.map(s => s.pokemon_name).join(' ')
+    return t.player_name.toLowerCase().includes(q) || t.tournament_name.toLowerCase().includes(q) || names.includes(q)
   })
 
-  async function handleLoad(team: FeaturedTeam) {
-    setLoadingId(team.id)
-    const results = await Promise.allSettled(team.pokemon.map(slug => fetchPokemon(slug)))
+  const filteredFeatured = FEATURED_TEAMS.filter(t => {
+    if (!filter) return true
+    const q = filter.toLowerCase()
+    return t.player.toLowerCase().includes(q) || t.handle.toLowerCase().includes(q) ||
+      t.archetype.toLowerCase().includes(q) || t.pokemon.some(p => p.includes(q))
+  })
+
+  async function handleLoadDb(team: typeof dbTeams[number]) {
+    setLoadingId(team.team_id)
+    const slugs = team.slots.slice(0, 6).map(s => s.pokemon_name)
+    const results = await Promise.allSettled(slugs.map(slug => fetchPokemonWithFallbacks(slug)))
+
+    const slotsToSet: { index: number; data: TeamSlot }[] = []
     results.forEach((result, i) => {
-      if (result.status === 'fulfilled') {
-        const pk = result.value
-        setSlot(i, {
+      if (result.status !== 'fulfilled') return
+      const pk = result.value
+      const dbSlot = team.slots[i]
+
+      // Mantenemos la habilidad cruda del DB si no está en pk.abilities
+      // (Champions tiene habilidades exclusivas que PokéAPI no expone).
+      // Y para items, devolvemos el slug crudo si no está en VGC_ITEMS
+      // (megastones de Champions, etc.).
+      const dbAbility = dbSlot.ability || ''
+      const matchedAbility =
+        pk.abilities.find(a => a.ability.name === dbAbility)?.ability.name
+        ?? (dbAbility || '')
+      const item = dbSlot.item
+        ? (VGC_ITEMS.find(it => it.slug === dbSlot.item)?.slug ?? dbSlot.item)
+        : ''
+
+      slotsToSet.push({
+        index: i,
+        data: {
           pokemonId: pk.id,
-          pokemonName: pk.name,
-          moves: ['', '', '', ''],
-          ability: pk.abilities[0]?.ability.name ?? '',
-          item: '',
-          nature: 'hardy',
-          teraType: '',
-          evs: { hp: 0, attack: 0, defense: 0, 'special-attack': 0, 'special-defense': 0, speed: 0 },
-        })
-      }
+          pokemonName: normalizePokemonSlug(pk.name),
+          moves: [dbSlot.move1 ?? '', dbSlot.move2 ?? '', dbSlot.move3 ?? '', dbSlot.move4 ?? ''],
+          ability: matchedAbility,
+          item,
+          nature: dbSlot.nature || '',
+          teraType: dbSlot.tera_type || '',
+          evs: {
+            hp: dbSlot.ev_hp ?? 0, attack: dbSlot.ev_atk ?? 0, defense: dbSlot.ev_def ?? 0,
+            'special-attack': dbSlot.ev_spa ?? 0, 'special-defense': dbSlot.ev_spd ?? 0, speed: dbSlot.ev_spe ?? 0,
+          },
+          ivs: { hp: 31, attack: 31, defense: 31, 'special-attack': 31, 'special-defense': 31, speed: 31 },
+        },
+      })
     })
+
+    // Las dos fuentes de Top Equipos son complementarias y nunca traen el set
+    // entero: Limitless siempre rellena moves + item + ability pero deja los
+    // EVs en 0; OP.GG siempre rellena item + ability + EVs pero no trae moves.
+    // Para cada slot incompleto, completamos lo que falte desde
+    // pokemonDefaultSet (Pikalytics top % → fallback a top spread de torneos).
+    await Promise.all(slotsToSet.map(async ({ data }) => {
+      if (!data.pokemonName) return
+
+      const allEvsZero    = Object.values(data.evs!).every(v => v === 0)
+      const allMovesEmpty = !data.moves.some(m => m)
+      const noItem        = !data.item
+      const noAbility     = !data.ability
+      const noNature      = !data.nature
+      const noTera        = !data.teraType
+
+      if (!allEvsZero && !allMovesEmpty && !noItem && !noAbility && !noNature && !noTera) return
+
+      const ds = await window.api.db.pokemonDefaultSet(data.pokemonName, regulation).catch(() => null)
+      if (!ds) return
+
+      if (allEvsZero    && ds.evs)      data.evs = ds.evs
+      if (allMovesEmpty && ds.moves.some(m => m)) data.moves = ds.moves
+      if (noItem        && ds.item)     data.item = ds.item
+      if (noAbility     && ds.ability)  data.ability = ds.ability
+      if (noNature      && ds.nature)   data.nature = ds.nature
+      if (noTera        && ds.teraType) data.teraType = ds.teraType
+    }))
+
+    // 'hardy' es el default neutro si nada lo rellenó (consume el tipado StatKey/Nature)
+    slotsToSet.forEach(({ data }) => { if (!data.nature) data.nature = 'hardy' })
+
+    slotsToSet.forEach(({ index, data }) => setSlot(index, data))
     setLoadingId(null)
-    setLoadedId(team.id)
+    setLoadedId(team.team_id)
     setTimeout(onLoad, 600)
   }
+
+  async function handleLoadFeatured(team: FeaturedTeam) {
+    const results = await Promise.allSettled(team.pokemon.map(slug => fetchPokemonWithFallbacks(slug)))
+    results.forEach((result, i) => {
+      if (result.status !== 'fulfilled') return
+      const pk = result.value
+      setSlot(i, {
+        pokemonId: pk.id, pokemonName: normalizePokemonSlug(pk.name), moves: ['', '', '', ''],
+        ability: pk.abilities[0]?.ability.name ?? '', item: '', nature: 'hardy', teraType: '',
+        evs: { hp: 0, attack: 0, defense: 0, 'special-attack': 0, 'special-defense': 0, speed: 0 },
+        ivs: { hp: 31, attack: 31, defense: 31, 'special-attack': 31, 'special-defense': 31, speed: 31 },
+      })
+    })
+    setTimeout(onLoad, 400)
+  }
+
+  const placementColor = (p: number) => p === 1 ? '#fbbf24' : p <= 4 ? '#94a3b8' : p <= 8 ? '#b45309' : '#6b7280'
 
   return (
     <div className="flex flex-col h-full overflow-hidden p-4">
       <div className="shrink-0 mb-3">
-        <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-1">
-          Equipos Destacados · Reg M-A · Victory Road + Pikalytics
-        </p>
+        <div className="flex items-center justify-between mb-1">
+          <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted">
+            {hasDbData ? `Torneos reales · PokeDB · ${dbTeams.length} equipos` : 'Equipos Destacados'}
+          </p>
+          {hasDbData && (
+            <button
+              onClick={() => setUseDb(v => !v)}
+              className="text-[10px] text-text-muted hover:text-accent transition-colors"
+            >
+              {useDb ? 'Ver clásicos' : 'Ver torneos DB'}
+            </button>
+          )}
+        </div>
         <p className="text-xs text-text-muted mb-3">
-          Equipos reales de torneo. Se cargan sin sets — usá ⚡ en el selector de Pokémon para aplicar el set por defecto.
+          {useDb && hasDbData
+            ? 'Equipos con datos completos: movimientos, objeto, habilidad y EVs.'
+            : 'Se cargan sin sets — usá ⚡ en el selector para aplicar set por defecto.'}
         </p>
         <input
           type="text"
-          placeholder="Buscar jugador, arquetipo o Pokémon..."
+          placeholder={useDb && hasDbData ? 'Buscar jugador, torneo o Pokémon...' : 'Buscar jugador, arquetipo o Pokémon...'}
           value={filter}
           onChange={e => setFilter(e.target.value)}
           className="w-full bg-bg-card border border-surface-border rounded-lg px-3 py-1.5 text-sm text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50"
@@ -1149,49 +1612,47 @@ function FeaturedTeamsPanel({ mode, onLoad }: { mode: 'own' | 'rival'; onLoad: (
       </div>
 
       <div className="flex-1 overflow-y-auto space-y-2">
-        {filtered.length === 0 && (
-          <p className="text-center text-text-muted text-sm py-10">Sin resultados</p>
+        {dbLoading && useDb && (
+          <p className="text-center text-text-muted text-sm py-10">Cargando desde PokeDB...</p>
         )}
-        {filtered.map(team => {
-          const archetypeKey = team.archetype.split(' / ')[0]
-          const color = ARCHETYPE_COLORS[archetypeKey] ?? '#888'
-          const isLoading = loadingId === team.id
-          const isDone = loadedId === team.id
 
+        {/* DB tournament teams */}
+        {useDb && hasDbData && !dbLoading && filteredDb.map(team => {
+          const isLoading = loadingId === team.team_id
+          const isDone = loadedId === team.team_id
+          const pColor = placementColor(team.placement)
           return (
-            <div
-              key={team.id}
-              className="flex items-center gap-3 p-3 bg-bg-card border border-surface-border rounded-xl hover:border-accent/30 transition-colors"
-            >
+            <div key={team.team_id}
+              className="flex items-center gap-3 p-3 bg-bg-card border border-surface-border rounded-xl hover:border-accent/30 transition-colors">
               {/* Sprites */}
               <div className="flex gap-0.5 shrink-0">
-                {team.pokemon.map((slug, i) => (
-                  <FeaturedSprite key={i} slug={slug} />
+                {team.slots.slice(0, 6).map((s, i) => (
+                  <FeaturedSprite key={i} slug={s.pokemon_name} />
                 ))}
               </div>
-
               {/* Info */}
               <div className="flex-1 min-w-0">
                 <div className="flex items-center gap-1.5 flex-wrap">
-                  <span className="text-sm font-semibold text-text-primary truncate">{team.player}</span>
-                  <span
-                    className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
-                    style={{ backgroundColor: `${color}22`, color, border: `1px solid ${color}44` }}
-                  >
-                    {team.archetype}
+                  <span className="text-sm font-semibold text-text-primary truncate">{team.player_name}</span>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
+                    style={{ backgroundColor: `${pColor}22`, color: pColor, border: `1px solid ${pColor}44` }}>
+                    #{team.placement}
                   </span>
+                  {team.record && (
+                    <span className="text-[10px] text-text-muted">{team.record}</span>
+                  )}
                 </div>
-                <p className="text-[10px] text-text-muted truncate">{team.countryFlag} {team.handle} · {team.source}</p>
+                <p className="text-[10px] text-text-muted truncate">
+                  {team.country && `${team.country} · `}{team.tournament_name} · {team.date?.slice(0, 10) ?? ''}
+                </p>
               </div>
-
-              {/* Load button */}
+              {/* Load */}
               <button
-                onClick={() => handleLoad(team)}
+                onClick={() => handleLoadDb(team)}
                 disabled={loadingId !== null}
                 className={`text-xs px-2.5 py-1 rounded-lg transition-colors font-semibold shrink-0 ${
-                  isDone
-                    ? 'bg-green-500/15 text-green-400'
-                    : 'bg-accent/15 text-accent hover:bg-accent/25 disabled:opacity-40'
+                  isDone ? 'bg-green-500/15 text-green-400'
+                  : 'bg-accent/15 text-accent hover:bg-accent/25 disabled:opacity-40'
                 }`}
               >
                 {isLoading ? '…' : isDone ? '✓' : 'Cargar'}
@@ -1199,6 +1660,40 @@ function FeaturedTeamsPanel({ mode, onLoad }: { mode: 'own' | 'rival'; onLoad: (
             </div>
           )
         })}
+        {useDb && hasDbData && filteredDb.length === 0 && !dbLoading && (
+          <p className="text-center text-text-muted text-sm py-10">Sin resultados</p>
+        )}
+
+        {/* Fallback: hardcoded featured teams */}
+        {(!useDb || !hasDbData) && filteredFeatured.map(team => {
+          const archetypeKey = team.archetype.split(' / ')[0]
+          const color = ARCHETYPE_COLORS[archetypeKey] ?? '#888'
+          return (
+            <div key={team.id}
+              className="flex items-center gap-3 p-3 bg-bg-card border border-surface-border rounded-xl hover:border-accent/30 transition-colors">
+              <div className="flex gap-0.5 shrink-0">
+                {team.pokemon.map((slug, i) => <FeaturedSprite key={i} slug={slug} />)}
+              </div>
+              <div className="flex-1 min-w-0">
+                <div className="flex items-center gap-1.5 flex-wrap">
+                  <span className="text-sm font-semibold text-text-primary truncate">{team.player}</span>
+                  <span className="text-[10px] font-bold px-1.5 py-0.5 rounded-full shrink-0"
+                    style={{ backgroundColor: `${color}22`, color, border: `1px solid ${color}44` }}>
+                    {team.archetype}
+                  </span>
+                </div>
+                <p className="text-[10px] text-text-muted truncate">{team.countryFlag} {team.handle} · {team.source}</p>
+              </div>
+              <button onClick={() => handleLoadFeatured(team)}
+                className="text-xs px-2.5 py-1 rounded-lg bg-accent/15 text-accent hover:bg-accent/25 transition-colors font-semibold shrink-0">
+                Cargar
+              </button>
+            </div>
+          )
+        })}
+        {(!useDb || !hasDbData) && filteredFeatured.length === 0 && (
+          <p className="text-center text-text-muted text-sm py-10">Sin resultados</p>
+        )}
       </div>
     </div>
   )
@@ -1218,14 +1713,14 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
   const [rightTab, setRightTab] = useState<'edit' | 'coverage' | 'saved' | 'import' | 'featured'>('edit')
 
   function handleSelectPokemon(id: number, name: string) {
-    setTeamSlot(activeTeamSlot, { ...team[activeTeamSlot], pokemonId: id, pokemonName: name })
+    setTeamSlot(activeTeamSlot, { ...team[activeTeamSlot], pokemonId: id, pokemonName: normalizePokemonSlug(name) })
     setPicking(false)
   }
 
   function handleSelectWithDefault(id: number, name: string, defaultSet: DefaultSet) {
     setTeamSlot(activeTeamSlot, {
       pokemonId: id,
-      pokemonName: name,
+      pokemonName: normalizePokemonSlug(name),
       moves: defaultSet.moves,
       ability: defaultSet.ability,
       item: defaultSet.item,
@@ -1242,21 +1737,30 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
 
   const [applyFeedback, setApplyFeedback] = useState<number | null>(null)
 
-  function handleApplyAllDefaultSets() {
+  async function handleApplyAllDefaultSets() {
     let count = 0
-    team.forEach((slot, i) => {
-      if (!slot.pokemonId || !slot.pokemonName) return
-      const ds = getDefaultSet(slot.pokemonName)
-      if (!ds) return
-      setTeamSlot(i, { ...slot, moves: ds.moves, ability: ds.ability, item: ds.item, nature: ds.nature, teraType: ds.teraType, evs: ds.evs })
+    for (const [i, slot] of team.entries()) {
+      if (!slot.pokemonId || !slot.pokemonName) continue
+      const dbSet = await window.api.db.pokemonDefaultSet(slot.pokemonName, selectedRegulationId)
+      const ds = dbSet ?? getDefaultSet(slot.pokemonName)
+      if (!ds) continue
+      setTeamSlot(i, {
+        ...slot,
+        moves: ds.moves,
+        ability: ds.ability || slot.ability,
+        item: ds.item || slot.item,
+        nature: ds.nature || slot.nature,
+        teraType: ds.teraType || slot.teraType,
+        evs: ds.evs,
+      })
       count++
-    })
+    }
     setApplyFeedback(count)
     setTimeout(() => setApplyFeedback(null), 2500)
   }
 
   const availableDefaultSets = useMemo(
-    () => team.filter(s => s.pokemonId && s.pokemonName && getDefaultSet(s.pokemonName)).length,
+    () => team.filter(s => s.pokemonId && s.pokemonName).length,
     [team]
   )
 
@@ -1372,6 +1876,7 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
           {rightTab === 'featured' ? (
             <FeaturedTeamsPanel
               mode={mode}
+              regulation={selectedRegulationId}
               onLoad={() => setRightTab('edit')}
             />
           ) : rightTab === 'import' ? (
@@ -1398,7 +1903,7 @@ export function TeamBuilder({ mode = 'own' }: { mode?: 'own' | 'rival' }) {
               />
             </div>
           ) : (
-            <SlotEditor slot={currentSlot} slotIndex={activeTeamSlot} setTeamSlot={setTeamSlot} />
+            <SlotEditor slot={currentSlot} slotIndex={activeTeamSlot} regulation={selectedRegulationId} setTeamSlot={setTeamSlot} />
           )}
         </div>
       </div>

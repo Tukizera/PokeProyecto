@@ -1,12 +1,4 @@
 /// <reference types="vite/client" />
 
-interface Window {
-  api: {
-    window: {
-      minimize: () => Promise<void>
-      maximize: () => Promise<void>
-      close: () => Promise<void>
-      isMaximized: () => Promise<boolean>
-    }
-  }
-}
+// El tipo de `window.api` se declara en `api/pokedb.ts` (interface ProDexApi)
+// y se extiende v\u00eda declaration merging en `api/turnAssistant.ts`.

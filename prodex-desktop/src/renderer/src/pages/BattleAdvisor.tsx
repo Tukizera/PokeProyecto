@@ -1,132 +1,121 @@
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { useAppStore } from '@/store/appStore'
-import { fetchPokemon, formatPokemonName, getSpriteUrl, getArtworkUrl } from '@/api/pokeapi'
+import { REGULATIONS } from '@/data/regulations'
+import { fetchPokemon, formatPokemonName, getSpriteUrl } from '@/api/pokeapi'
 import { TYPE_COLORS } from '@/data/typeColors'
 import { VGC_ITEMS } from '@/data/vgcItems'
+import {
+  GROQ_API_KEY_STORAGE,
+  buildGroqBattleUserJson,
+  runGroqTurnAdvisor,
+  type SlotStateLite,
+} from '@/api/groqAdvisor'
 import { TypeBadge } from '@/components/ui/TypeBadge'
 import type { TeamSlot } from '@/types/pokemon'
+import {
+  type TaPokemonInput,
+  type TaBattleConditions,
+  type TaAnalyzeResponse,
+  type TaSideEffectsFlags,
+  type TaSideEffectsDuration,
+  type TaWeather, type TaField, type TaRoom,
+  type RankedCombination,
+  EMPTY_STATS,
+  DEFAULT_BATTLE_CONDITIONS,
+  buildTaPokemonInput,
+  buildTaTeam,
+  slugToShowdownName,
+  analyzeTurn,
+  rankCombinations,
+} from '@/api/turnAssistant'
 
-// ── Types ─────────────────────────────────────────────────────────────────────
+// ─── Volatile statuses ────────────────────────────────────────────────────────
+//
+// Lista oficial que TA descarga desde `/volatile.txt`. La traducimos al UI en
+// español pero el `value` que mandamos por la API coincide con el de TA.
+//
+// Algunos volátiles muy técnicos se ocultan tras un toggle "más" para no
+// abrumar la UI; aparecen igual cuando el usuario expande la lista.
 
-type StatusCondition = 'none' | 'burned' | 'paralyzed' | 'poisoned' | 'badly-poisoned' | 'asleep'
+interface VolStatus { value: string; label: string; common?: boolean }
+
+const VOLATILE_STATUSES: VolStatus[] = [
+  // — Frecuentes en VGC doubles —
+  { value: 'taunt',           label: 'Mofa',           common: true },
+  { value: 'encore',          label: 'Otra Vez',       common: true },
+  { value: 'disable',         label: 'Inhabilitar',    common: true },
+  { value: 'torment',         label: 'Tormento',       common: true },
+  { value: 'confusion',       label: 'Confusión',      common: true },
+  { value: 'infatuation',     label: 'Enamorado',      common: true },
+  { value: 'seeded',          label: 'Drenadoras',     common: true },
+  { value: 'bound',           label: 'Atrapado',       common: true },
+  { value: 'perish song',     label: 'C. Fúnebre',     common: true },
+  { value: 'cursed',          label: 'Maldición',      common: true },
+  { value: 'nightmare',       label: 'Pesadilla',      common: true },
+  { value: 'salt cure',       label: 'Sal',            common: true },
+  { value: 'embargo',         label: 'Embargo',        common: true },
+  { value: 'heal block',      label: 'Blq. Cura',      common: true },
+  { value: 'telekinesis',     label: 'Telequinesis',   common: true },
+  { value: 'grounded',        label: 'Arraigado',      common: true },
+  { value: 'magnetic rise',   label: 'Levitación',     common: true },
+  { value: 'aqua ring',       label: 'Aqua Aro',       common: true },
+  { value: 'ingrain',         label: 'Raíces',         common: true },
+  { value: 'laser focus',     label: 'Pulso Láser',    common: true },
+  { value: 'flinch',          label: 'Retroceso',      common: true },
+  { value: 'choice lock (choice band, etc.)', label: 'Choice Lock', common: true },
+  // — Avanzados —
+  { value: 'splinters',       label: 'Astillas' },
+  { value: 'taking aim',      label: 'Apuntando' },
+  { value: 'drowsy',          label: 'Adormecido' },
+  { value: 'charged',         label: 'Cargado' },
+  { value: 'stockpile count', label: 'Reserva' },
+  { value: 'defense curl',    label: 'Rizo Defensa' },
+  { value: 'primed',          label: 'Primed' },
+  { value: 'imprison',        label: 'Sellar' },
+  { value: 'throat chop',     label: 'Golpe Garganta' },
+  { value: 'getting pumped',  label: 'Concentrado' },
+  { value: 'guard split',     label: 'Isoguardia' },
+  { value: 'power split',     label: 'Isofuerza' },
+  { value: 'speed swap',      label: 'Cede-Velocidad' },
+  { value: 'power trick',     label: 'Truco-Fuerza' },
+  { value: 'power boost',     label: 'Power Boost' },
+  { value: 'power drop',      label: 'Power Drop' },
+  { value: 'guard boost',     label: 'Guard Boost' },
+  { value: 'guard drop',      label: 'Guard Drop' },
+  { value: 'critical hit boost', label: 'Crítico+' },
+  { value: 'obscured',        label: 'Oscurecido' },
+  { value: 'rampage',         label: 'Furia ciega' },
+  { value: 'rolling',         label: 'Rodando' },
+  { value: 'uproar',          label: 'Alboroto' },
+  { value: 'fixated',         label: 'Fijado' },
+  { value: 'bide',            label: 'Venganza' },
+  { value: 'recharging',      label: 'Recargando' },
+  { value: 'semi-invulnerable turn', label: 'Semi-invulnerable' },
+  { value: 'transient',       label: 'Transient' },
+  { value: 'bracing',         label: 'Aguantando' },
+  { value: 'center of attention', label: 'Centro de atención' },
+  { value: 'magic coat',      label: 'Capa Mágica' },
+]
+
+// ─── Slot state ───────────────────────────────────────────────────────────────
 
 interface SlotState {
   teamIndex: number | null
   hpPercent: number
-  status: StatusCondition
-  atkStage: number; defStage: number; spatkStage: number; spdefStage: number; spdStage: number
-  accStage: number; evaStage: number
+  /** Stat stages atk/def/spa/spd/spe/acc/eva en escala -6..+6. */
+  stages: { atk: number; def: number; spa: number; spd: number; spe: number; acc: number; eva: number }
   volatileStatuses: string[]
+  filterStats: boolean
 }
-
-interface SideConditions {
-  tailwind: boolean; tailwindTurns: number
-  reflect: boolean; reflectTurns: number
-  lightScreen: boolean; lightScreenTurns: number
-  auroraVeil: boolean; auroraVeilTurns: number
-  spikes: number        // 0–3
-  toxicSpikes: number   // 0–2
-  stealthRock: boolean
-  stickyWeb: boolean
-}
-
-interface FieldState {
-  weather: 'none' | 'rain' | 'sun' | 'sand' | 'snow'
-  weatherTurns: number
-  terrain: 'none' | 'electric' | 'grassy' | 'misty' | 'psychic'
-  terrainTurns: number
-  roomEffect: 'none' | 'trick-room' | 'magic-room' | 'wonder-room'
-  roomTurns: number
-  mySide: SideConditions
-  rivalSide: SideConditions
-}
-
-const VOLATILE_STATUSES: { key: string; label: string }[] = [
-  { key: 'confusion', label: 'Confusión' },
-  { key: 'taunt', label: 'Mofa' },
-  { key: 'encore', label: 'Otra vez' },
-  { key: 'disable', label: 'Inhabilitar' },
-  { key: 'torment', label: 'Tormento' },
-  { key: 'infatuation', label: 'Enamorado' },
-  { key: 'seeded', label: 'Drenadoras' },
-  { key: 'bound', label: 'Atrapado' },
-  { key: 'perish-song', label: 'C. Fúnebre' },
-  { key: 'cursed', label: 'Maldición' },
-  { key: 'nightmare', label: 'Pesadilla' },
-  { key: 'salt-cure', label: 'Sal' },
-  { key: 'embargo', label: 'Embargo' },
-  { key: 'heal-block', label: 'Blq. Cura' },
-  { key: 'telekinesis', label: 'Telequinesis' },
-  { key: 'grounded', label: 'Arraigado' },
-  { key: 'magnetic-rise', label: 'Levitación' },
-  { key: 'identified', label: 'Identificado' },
-]
 
 const emptySlotState = (): SlotState => ({
-  teamIndex: null, hpPercent: 100, status: 'none',
-  atkStage: 0, defStage: 0, spatkStage: 0, spdefStage: 0, spdStage: 0,
-  accStage: 0, evaStage: 0, volatileStatuses: [],
+  teamIndex: null, hpPercent: 100,
+  stages: { atk: 0, def: 0, spa: 0, spd: 0, spe: 0, acc: 0, eva: 0 },
+  volatileStatuses: [], filterStats: false,
 })
 
-const emptySide = (): SideConditions => ({
-  tailwind: false, tailwindTurns: 0,
-  reflect: false, reflectTurns: 0,
-  lightScreen: false, lightScreenTurns: 0,
-  auroraVeil: false, auroraVeilTurns: 0,
-  spikes: 0, toxicSpikes: 0,
-  stealthRock: false, stickyWeb: false,
-})
-
-const defaultField = (): FieldState => ({
-  weather: 'none', weatherTurns: 0,
-  terrain: 'none', terrainTurns: 0,
-  roomEffect: 'none', roomTurns: 0,
-  mySide: emptySide(), rivalSide: emptySide(),
-})
-
-// ── Helpers ───────────────────────────────────────────────────────────────────
-
-function stageMult(n: number) { return n >= 0 ? (2 + n) / 2 : 2 / (2 - n) }
-function stageLabel(n: number) { return n > 0 ? `+${n}` : `${n}` }
-
-const STATUS_LABELS: Record<StatusCondition, string> = {
-  none: 'Normal', burned: 'Quemado', paralyzed: 'Paralizado',
-  poisoned: 'Envenenado', 'badly-poisoned': 'Muy env.', asleep: 'Dormido',
-}
-const STATUS_COLORS: Record<StatusCondition, string> = {
-  none: '#555', burned: '#F08030', paralyzed: '#F8D030',
-  poisoned: '#A040A0', 'badly-poisoned': '#7038F8', asleep: '#6890F0',
-}
-
-const NATURES_MAP: Record<string, { plus?: string; minus?: string }> = {
-  hardy: {}, lonely: { plus: 'attack', minus: 'defense' },
-  brave: { plus: 'attack', minus: 'speed' }, adamant: { plus: 'attack', minus: 'special-attack' },
-  naughty: { plus: 'attack', minus: 'special-defense' }, bold: { plus: 'defense', minus: 'attack' },
-  docile: {}, relaxed: { plus: 'defense', minus: 'speed' },
-  impish: { plus: 'defense', minus: 'special-attack' }, lax: { plus: 'defense', minus: 'special-defense' },
-  timid: { plus: 'speed', minus: 'attack' }, hasty: { plus: 'speed', minus: 'defense' },
-  serious: {}, jolly: { plus: 'speed', minus: 'special-attack' },
-  naive: { plus: 'speed', minus: 'special-defense' }, modest: { plus: 'special-attack', minus: 'attack' },
-  mild: { plus: 'special-attack', minus: 'defense' }, quiet: { plus: 'special-attack', minus: 'speed' },
-  bashful: {}, rash: { plus: 'special-attack', minus: 'special-defense' },
-  calm: { plus: 'special-defense', minus: 'attack' }, gentle: { plus: 'special-defense', minus: 'defense' },
-  sassy: { plus: 'special-defense', minus: 'speed' }, careful: { plus: 'special-defense', minus: 'special-attack' },
-  quirky: {},
-}
-
-function natureMod(nature: string, stat: string) {
-  const n = NATURES_MAP[nature] ?? {}
-  if (n.plus === stat) return 1.1
-  if (n.minus === stat) return 0.9
-  return 1.0
-}
-
-function champStat(base: number, ev: number, mod: number, isHp: boolean) {
-  return isHp ? base + ev : Math.floor((base + ev) * mod)
-}
-
-// ── Stat stage control ────────────────────────────────────────────────────────
+// ─── UI helpers ───────────────────────────────────────────────────────────────
 
 function StageControl({ label, value, onChange }: { label: string; value: number; onChange: (v: number) => void }) {
   return (
@@ -143,12 +132,28 @@ function StageControl({ label, value, onChange }: { label: string; value: number
   )
 }
 
-// ── Active Pokémon card ───────────────────────────────────────────────────────
+function TurnsInput({ value, onChange, max = 8 }: { value: number; onChange: (v: number) => void; max?: number }) {
+  return (
+    <div className="flex items-center gap-1 shrink-0">
+      <span className="text-[9px] text-text-muted">Turnos</span>
+      <input
+        type="number" min={0} max={max} value={value}
+        onChange={e => onChange(Math.max(0, Math.min(max, parseInt(e.target.value) || 0)))}
+        className="w-10 text-center text-xs bg-bg-card border border-surface-border rounded px-1 py-0.5 text-text-primary focus:outline-none focus:border-accent/50"
+      />
+    </div>
+  )
+}
 
-function ActivePokemonCard({ label, accentColor, team, state, onChange }: {
+// ─── Active Pokémon card ──────────────────────────────────────────────────────
+
+function ActivePokemonCard({
+  label, accentColor, team, state, onChange,
+}: {
   label: string; accentColor: string; team: TeamSlot[]
   state: SlotState; onChange: (s: SlotState) => void
 }) {
+  const [showAllVol, setShowAllVol] = useState(false)
   const slot = state.teamIndex !== null ? team[state.teamIndex] : null
   const { data: pokemon } = useQuery({
     queryKey: ['pokemon', slot?.pokemonId ?? 0],
@@ -156,21 +161,21 @@ function ActivePokemonCard({ label, accentColor, team, state, onChange }: {
     staleTime: Infinity, enabled: !!slot?.pokemonId,
   })
 
-  const STATUS_OPTIONS: StatusCondition[] = ['none', 'burned', 'paralyzed', 'poisoned', 'badly-poisoned', 'asleep']
   const STAGES = [
-    { key: 'atkStage' as const, label: 'Atq' }, { key: 'defStage' as const, label: 'Def' },
-    { key: 'spatkStage' as const, label: 'AtE' }, { key: 'spdefStage' as const, label: 'DeE' },
-    { key: 'spdStage' as const, label: 'Vel' }, { key: 'accStage' as const, label: 'Pre' },
-    { key: 'evaStage' as const, label: 'Eva' },
+    { key: 'atk' as const, label: 'Atq' }, { key: 'def' as const, label: 'Def' },
+    { key: 'spa' as const, label: 'AtE' }, { key: 'spd' as const, label: 'DeE' },
+    { key: 'spe' as const, label: 'Vel' }, { key: 'acc' as const, label: 'Pre' },
+    { key: 'eva' as const, label: 'Eva' },
   ]
 
   const hpColor = state.hpPercent <= 25 ? '#f87171' : state.hpPercent <= 50 ? '#fbbf24' : '#4ade80'
+  const showdownName = slot?.pokemonName ? slugToShowdownName(slot.pokemonName) : ''
+  const visibleVols = showAllVol ? VOLATILE_STATUSES : VOLATILE_STATUSES.filter(v => v.common)
 
   return (
     <div className="bg-bg-card border-2 rounded-2xl overflow-hidden transition-all"
       style={{ borderColor: slot?.pokemonId ? accentColor + '80' : 'rgba(255,255,255,0.08)' }}>
 
-      {/* Slot selector */}
       <div className="px-3 pt-3 pb-2">
         <p className="text-[9px] font-bold uppercase tracking-widest mb-1.5" style={{ color: accentColor }}>{label}</p>
         <select
@@ -187,11 +192,10 @@ function ActivePokemonCard({ label, accentColor, team, state, onChange }: {
 
       {slot?.pokemonId && pokemon ? (
         <div className="px-3 pb-3 space-y-2.5">
-          {/* Pokémon identity */}
           <div className="flex items-center gap-2.5">
             <img src={getSpriteUrl(slot.pokemonId)} alt="" className="w-12 h-12 object-contain shrink-0" />
             <div className="flex-1 min-w-0">
-              <p className="text-sm font-bold text-text-primary leading-tight truncate">
+              <p className="text-sm font-bold text-text-primary leading-tight truncate" title={`Showdown: ${showdownName}`}>
                 {formatPokemonName(slot.pokemonName ?? '')}
               </p>
               <div className="flex gap-1 mt-0.5 flex-wrap">
@@ -210,7 +214,7 @@ function ActivePokemonCard({ label, accentColor, team, state, onChange }: {
             </div>
           </div>
 
-          {/* HP bar */}
+          {/* HP */}
           <div className="space-y-1">
             <div className="flex items-center justify-between">
               <span className="text-[9px] font-bold uppercase tracking-widest text-text-muted">HP</span>
@@ -218,78 +222,61 @@ function ActivePokemonCard({ label, accentColor, team, state, onChange }: {
             </div>
             <div className="relative h-2 rounded-full bg-white/10">
               <div className="h-full rounded-full transition-all" style={{ width: `${state.hpPercent}%`, backgroundColor: hpColor }} />
+              <input type="range" min={0} max={100} value={state.hpPercent}
+                onChange={e => onChange({ ...state, hpPercent: parseInt(e.target.value) })}
+                className="absolute inset-0 w-full h-full opacity-0 cursor-pointer" />
             </div>
-            <input type="range" min={0} max={100} value={state.hpPercent}
-              onChange={e => onChange({ ...state, hpPercent: parseInt(e.target.value) })}
-              className="w-full h-1 opacity-0 cursor-pointer -mt-2" />
-          </div>
-
-          {/* Status */}
-          <div className="flex flex-wrap gap-1">
-            {STATUS_OPTIONS.map(s => (
-              <button key={s} onClick={() => onChange({ ...state, status: s })}
-                className="text-[9px] px-1.5 py-0.5 rounded-full border transition-all font-semibold"
-                style={state.status === s ? {
-                  backgroundColor: s === 'none' ? 'rgba(255,255,255,0.12)' : `${STATUS_COLORS[s]}30`,
-                  color: s === 'none' ? '#ccc' : STATUS_COLORS[s],
-                  borderColor: s === 'none' ? 'rgba(255,255,255,0.25)' : `${STATUS_COLORS[s]}60`,
-                } : { backgroundColor: 'transparent', color: '#444', borderColor: 'rgba(255,255,255,0.06)' }}>
-                {STATUS_LABELS[s]}
-              </button>
-            ))}
           </div>
 
           {/* Stat stages */}
           <div className="flex flex-wrap gap-x-2 gap-y-0.5">
-            {STAGES.map(({ key, label }) => (
-              <StageControl key={key} label={label} value={state[key]}
-                onChange={v => onChange({ ...state, [key]: v })} />
+            {STAGES.map(({ key, label: lbl }) => (
+              <StageControl key={key} label={lbl} value={state.stages[key]}
+                onChange={v => onChange({ ...state, stages: { ...state.stages, [key]: v } })} />
             ))}
           </div>
 
-          {/* Volatile statuses */}
+          {/* Filter Stats toggle */}
+          <label className="flex items-center gap-2 cursor-pointer select-none pt-1 border-t border-white/5">
+            <input type="checkbox" checked={state.filterStats}
+              onChange={e => onChange({ ...state, filterStats: e.target.checked })}
+              className="w-3.5 h-3.5 accent-accent" />
+            <span className="text-[10px] text-text-muted">Usar stages como filtro estricto</span>
+          </label>
+
+          {/* Volatiles */}
           <div className="pt-0.5 border-t border-white/5">
-            <p className="text-[9px] font-bold uppercase tracking-widest text-text-muted mb-1">Estados volátiles</p>
-            <div className="flex flex-wrap gap-1">
-              {VOLATILE_STATUSES.map(vs => {
-                const active = state.volatileStatuses.includes(vs.key)
+            <div className="flex items-center justify-between mb-1">
+              <p className="text-[9px] font-bold uppercase tracking-widest text-text-muted">Estados volátiles</p>
+              <button onClick={() => setShowAllVol(v => !v)}
+                className="text-[9px] text-accent hover:underline">
+                {showAllVol ? 'Ocultar avanzados' : `+${VOLATILE_STATUSES.length - VOLATILE_STATUSES.filter(v => v.common).length} más`}
+              </button>
+            </div>
+            <div className="flex flex-wrap gap-1 max-h-32 overflow-y-auto">
+              {visibleVols.map(vs => {
+                const active = state.volatileStatuses.includes(vs.value)
                 return (
-                  <button
-                    key={vs.key}
+                  <button key={vs.value}
                     onClick={() => onChange({
                       ...state,
                       volatileStatuses: active
-                        ? state.volatileStatuses.filter(s => s !== vs.key)
-                        : [...state.volatileStatuses, vs.key],
+                        ? state.volatileStatuses.filter(s => s !== vs.value)
+                        : [...state.volatileStatuses, vs.value],
                     })}
+                    title={vs.value}
                     className="text-[9px] px-1.5 py-0.5 rounded-full border transition-all font-semibold"
                     style={active ? {
-                      backgroundColor: '#f8d03030',
-                      color: '#f8d030',
-                      borderColor: '#f8d03060',
+                      backgroundColor: '#f8d03030', color: '#f8d030', borderColor: '#f8d03060',
                     } : {
-                      backgroundColor: 'transparent',
-                      color: '#444',
-                      borderColor: 'rgba(255,255,255,0.06)',
-                    }}
-                  >
+                      backgroundColor: 'transparent', color: '#444', borderColor: 'rgba(255,255,255,0.06)',
+                    }}>
                     {vs.label}
                   </button>
                 )
               })}
             </div>
           </div>
-
-          {/* Moves */}
-          {slot.moves.some(Boolean) && (
-            <div className="flex flex-wrap gap-1 pt-0.5 border-t border-white/5">
-              {slot.moves.filter(Boolean).map((m, i) => (
-                <span key={i} className="text-[9px] px-1.5 py-0.5 rounded bg-surface-DEFAULT border border-surface-border text-text-secondary">
-                  {formatPokemonName(m)}
-                </span>
-              ))}
-            </div>
-          )}
         </div>
       ) : (
         <div className="flex items-center justify-center h-20 text-text-muted text-xs pb-3">
@@ -300,52 +287,64 @@ function ActivePokemonCard({ label, accentColor, team, state, onChange }: {
   )
 }
 
-// ── Battle Conditions Modal ───────────────────────────────────────────────────
+// ─── Battle Conditions Modal ──────────────────────────────────────────────────
 
-function TurnsInput({ value, onChange }: { value: number; onChange: (v: number) => void }) {
-  return (
-    <div className="flex items-center gap-1 shrink-0">
-      <span className="text-[9px] text-text-muted">Turnos</span>
-      <input
-        type="number" min={0} max={8} value={value}
-        onChange={e => onChange(Math.max(0, Math.min(8, parseInt(e.target.value) || 0)))}
-        className="w-10 text-center text-xs bg-bg-card border border-surface-border rounded px-1 py-0.5 text-text-primary focus:outline-none focus:border-accent/50"
-      />
-    </div>
-  )
-}
-
-function SidePanel({ title, side, onChange }: {
-  title: string; side: SideConditions; onChange: (s: SideConditions) => void
+function SidePanel({ title, conditions, side, onChange }: {
+  title: string
+  conditions: TaBattleConditions
+  side: 'yourSide' | 'opponentSide'
+  onChange: (c: TaBattleConditions) => void
 }) {
-  function toggleScreen(key: 'tailwind' | 'reflect' | 'lightScreen' | 'auroraVeil') {
-    const turnsKey = `${key}Turns` as keyof SideConditions
-    onChange({ ...side, [key]: !side[key], [turnsKey]: !side[key] ? 3 : 0 })
+  const flags    = conditions.sideEffects[side]
+  const duration = conditions.sideEffectsDuration[side]
+  const hazards    = conditions.entryHazards[side]
+  const hazLevel   = conditions.entryHazardsLevel[side]
+
+  function setFlag<K extends keyof TaSideEffectsFlags>(k: K, v: boolean) {
+    onChange({
+      ...conditions,
+      sideEffects:         { ...conditions.sideEffects,         [side]: { ...flags,    [k]: v } },
+      sideEffectsDuration: { ...conditions.sideEffectsDuration, [side]: { ...duration, [k]: v ? (k === 'tailwind' ? 4 : 5) : 0 } },
+    })
+  }
+  function setDur<K extends keyof TaSideEffectsDuration>(k: K, v: number) {
+    onChange({ ...conditions, sideEffectsDuration: { ...conditions.sideEffectsDuration, [side]: { ...duration, [k]: v } } })
+  }
+  function setHazardBool(k: 'stealthrock' | 'stickyweb', v: boolean) {
+    onChange({ ...conditions, entryHazards: { ...conditions.entryHazards, [side]: { ...hazards, [k]: v } } })
+  }
+  function setHazardLevel(k: 'spikes' | 'toxicspikes', v: number) {
+    onChange({
+      ...conditions,
+      entryHazards:      { ...conditions.entryHazards,      [side]: { ...hazards,  [k]: v > 0 } },
+      entryHazardsLevel: { ...conditions.entryHazardsLevel, [side]: { ...hazLevel, [k]: v } },
+    })
+  }
+
+  const SCREEN_LABELS: Record<keyof TaSideEffectsFlags, { label: string; defaultTurns: number }> = {
+    tailwind:    { label: 'Tailwind',     defaultTurns: 4 },
+    reflect:     { label: 'Reflect',      defaultTurns: 5 },
+    lightscreen: { label: 'Light Screen', defaultTurns: 5 },
+    auroraveil:  { label: 'Aurora Veil',  defaultTurns: 5 },
   }
 
   return (
     <div className="flex-1 space-y-2">
       <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted">{title}</p>
 
-      {/* Screen effects */}
-      {(['tailwind', 'reflect', 'lightScreen', 'auroraVeil'] as const).map(key => {
-        const labels: Record<string, string> = { tailwind: 'Tailwind', reflect: 'Reflect', lightScreen: 'Light Screen', auroraVeil: 'Aurora Veil' }
-        const turnsKey = `${key}Turns` as keyof SideConditions
-        return (
-          <div key={key} className="flex items-center gap-2">
-            <button
-              onClick={() => toggleScreen(key)}
-              className={`flex-1 text-[10px] px-2 py-1 rounded-lg border text-left transition-all ${side[key] ? 'bg-accent/20 border-accent/40 text-accent font-semibold' : 'border-surface-border text-text-muted hover:text-text-primary'}`}>
-              {labels[key]}
-            </button>
-            {side[key] && (
-              <TurnsInput value={side[turnsKey] as number} onChange={v => onChange({ ...side, [turnsKey]: v })} />
-            )}
-          </div>
-        )
-      })}
+      {(Object.keys(SCREEN_LABELS) as (keyof TaSideEffectsFlags)[]).map(k => (
+        <div key={k} className="flex items-center gap-2">
+          <button
+            onClick={() => setFlag(k, !flags[k])}
+            className={`flex-1 text-[10px] px-2 py-1 rounded-lg border text-left transition-all ${flags[k] ? 'bg-accent/20 border-accent/40 text-accent font-semibold' : 'border-surface-border text-text-muted hover:text-text-primary'}`}>
+            {SCREEN_LABELS[k].label}
+          </button>
+          {flags[k] && (
+            <TurnsInput value={duration[k]} onChange={v => setDur(k, v)} max={8} />
+          )}
+        </div>
+      ))}
 
-      {/* Entry hazards */}
       <div className="pt-1 border-t border-white/5 space-y-1.5">
         <p className="text-[9px] text-text-muted font-semibold uppercase tracking-wide">Trampas</p>
 
@@ -353,8 +352,8 @@ function SidePanel({ title, side, onChange }: {
           <span className="flex-1 text-[10px] text-text-secondary">Púas</span>
           <div className="flex gap-1">
             {[0, 1, 2, 3].map(n => (
-              <button key={n} onClick={() => onChange({ ...side, spikes: n })}
-                className={`w-6 h-6 rounded text-[10px] font-bold transition-all ${side.spikes === n ? 'bg-accent text-white' : 'bg-surface-DEFAULT text-text-muted hover:bg-surface-hover'}`}>
+              <button key={n} onClick={() => setHazardLevel('spikes', n)}
+                className={`w-6 h-6 rounded text-[10px] font-bold transition-all ${(hazLevel.spikes ?? 0) === n ? 'bg-accent text-white' : 'bg-surface-DEFAULT text-text-muted hover:bg-surface-hover'}`}>
                 {n}
               </button>
             ))}
@@ -365,22 +364,22 @@ function SidePanel({ title, side, onChange }: {
           <span className="flex-1 text-[10px] text-text-secondary">Púas Tóxicas</span>
           <div className="flex gap-1">
             {[0, 1, 2].map(n => (
-              <button key={n} onClick={() => onChange({ ...side, toxicSpikes: n })}
-                className={`w-6 h-6 rounded text-[10px] font-bold transition-all ${side.toxicSpikes === n ? 'bg-accent text-white' : 'bg-surface-DEFAULT text-text-muted hover:bg-surface-hover'}`}>
+              <button key={n} onClick={() => setHazardLevel('toxicspikes', n)}
+                className={`w-6 h-6 rounded text-[10px] font-bold transition-all ${(hazLevel.toxicspikes ?? 0) === n ? 'bg-accent text-white' : 'bg-surface-DEFAULT text-text-muted hover:bg-surface-hover'}`}>
                 {n}
               </button>
             ))}
           </div>
         </div>
 
-        {(['stealthRock', 'stickyWeb'] as const).map(key => {
-          const labels: Record<string, string> = { stealthRock: 'Roca Afilada', stickyWeb: 'Red Viscosa' }
+        {(['stealthrock', 'stickyweb'] as const).map(k => {
+          const labels: Record<string, string> = { stealthrock: 'Roca Afilada', stickyweb: 'Red Viscosa' }
           return (
-            <div key={key} className="flex items-center gap-2">
-              <span className="flex-1 text-[10px] text-text-secondary">{labels[key]}</span>
-              <button onClick={() => onChange({ ...side, [key]: !side[key] })}
-                className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-all ${side[key] ? 'bg-red-500/20 text-red-400 border border-red-500/40' : 'bg-surface-DEFAULT text-text-muted border border-surface-border hover:text-text-primary'}`}>
-                {side[key] ? 'Activo' : 'No'}
+            <div key={k} className="flex items-center gap-2">
+              <span className="flex-1 text-[10px] text-text-secondary">{labels[k]}</span>
+              <button onClick={() => setHazardBool(k, !hazards[k])}
+                className={`px-2 py-0.5 rounded text-[10px] font-semibold transition-all ${hazards[k] ? 'bg-red-500/20 text-red-400 border border-red-500/40' : 'bg-surface-DEFAULT text-text-muted border border-surface-border hover:text-text-primary'}`}>
+                {hazards[k] ? 'Activa' : 'No'}
               </button>
             </div>
           )
@@ -390,13 +389,15 @@ function SidePanel({ title, side, onChange }: {
   )
 }
 
-function BattleConditionsModal({ field, onChange, onClose }: {
-  field: FieldState; onChange: (f: FieldState) => void; onClose: () => void
+function BattleConditionsModal({ conditions, onChange, onClose }: {
+  conditions: TaBattleConditions
+  onChange: (c: TaBattleConditions) => void
+  onClose: () => void
 }) {
-  const [local, setLocal] = useState<FieldState>(field)
+  const [local, setLocal] = useState<TaBattleConditions>(conditions)
 
   function apply() { onChange(local); onClose() }
-  function clear() { setLocal(defaultField()) }
+  function clear() { setLocal(DEFAULT_BATTLE_CONDITIONS) }
 
   return (
     <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
@@ -408,69 +409,65 @@ function BattleConditionsModal({ field, onChange, onClose }: {
 
         <div className="flex-1 overflow-y-auto px-5 py-4 space-y-5">
 
-          {/* Field conditions */}
           <div>
             <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-3">Condiciones globales</p>
             <div className="space-y-2.5">
-              {/* Weather */}
               <div className="flex items-center gap-3">
                 <span className="text-xs text-text-secondary w-16 shrink-0">Clima</span>
                 <select value={local.weather}
-                  onChange={e => setLocal({ ...local, weather: e.target.value as FieldState['weather'] })}
+                  onChange={e => setLocal({ ...local, weather: e.target.value as TaWeather })}
                   className="flex-1 bg-bg-card border border-surface-border rounded-lg px-2 py-1.5 text-sm text-text-primary focus:outline-none">
                   <option value="none">Despejado</option>
                   <option value="rain">🌧 Lluvia</option>
                   <option value="sun">☀️ Sol intenso</option>
-                  <option value="sand">🌪 Arena</option>
+                  <option value="sand">🌪 Tormenta de arena</option>
                   <option value="snow">❄️ Nieve</option>
+                  <option value="hail">🧊 Granizo</option>
                 </select>
                 {local.weather !== 'none' && (
-                  <TurnsInput value={local.weatherTurns} onChange={v => setLocal({ ...local, weatherTurns: v })} />
+                  <TurnsInput value={local.weatherDuration} onChange={v => setLocal({ ...local, weatherDuration: v })} />
                 )}
               </div>
 
-              {/* Terrain */}
               <div className="flex items-center gap-3">
                 <span className="text-xs text-text-secondary w-16 shrink-0">Terreno</span>
-                <select value={local.terrain}
-                  onChange={e => setLocal({ ...local, terrain: e.target.value as FieldState['terrain'] })}
+                <select value={local.field}
+                  onChange={e => setLocal({ ...local, field: e.target.value as TaField })}
                   className="flex-1 bg-bg-card border border-surface-border rounded-lg px-2 py-1.5 text-sm text-text-primary focus:outline-none">
                   <option value="none">Ninguno</option>
-                  <option value="electric">⚡ Terreno eléctrico</option>
-                  <option value="grassy">🌿 Terreno herboso</option>
-                  <option value="misty">🌫 Terreno brumoso</option>
-                  <option value="psychic">🔮 Terreno psíquico</option>
+                  <option value="electric">⚡ Eléctrico</option>
+                  <option value="grassy">🌿 Herboso</option>
+                  <option value="misty">🌫 Brumoso</option>
+                  <option value="psychic">🔮 Psíquico</option>
                 </select>
-                {local.terrain !== 'none' && (
-                  <TurnsInput value={local.terrainTurns} onChange={v => setLocal({ ...local, terrainTurns: v })} />
+                {local.field !== 'none' && (
+                  <TurnsInput value={local.fieldDuration} onChange={v => setLocal({ ...local, fieldDuration: v })} />
                 )}
               </div>
 
-              {/* Room Effect */}
               <div className="flex items-center gap-3">
                 <span className="text-xs text-text-secondary w-16 shrink-0">Sala</span>
-                <select value={local.roomEffect}
-                  onChange={e => setLocal({ ...local, roomEffect: e.target.value as FieldState['roomEffect'] })}
+                <select value={local.room}
+                  onChange={e => setLocal({ ...local, room: e.target.value as TaRoom })}
                   className="flex-1 bg-bg-card border border-surface-border rounded-lg px-2 py-1.5 text-sm text-text-primary focus:outline-none">
                   <option value="none">Ninguna</option>
-                  <option value="trick-room">Sala Trucos</option>
-                  <option value="magic-room">Sala Mágica</option>
-                  <option value="wonder-room">Sala Extraña</option>
+                  <option value="trick">Sala Trucos</option>
+                  <option value="magic">Sala Mágica</option>
+                  <option value="wonder">Sala Extraña</option>
                 </select>
-                {local.roomEffect !== 'none' && (
-                  <TurnsInput value={local.roomTurns} onChange={v => setLocal({ ...local, roomTurns: v })} />
+                {local.room !== 'none' && (
+                  <TurnsInput value={local.roomDuration} onChange={v => setLocal({ ...local, roomDuration: v })} />
                 )}
               </div>
             </div>
           </div>
 
-          {/* Side effects */}
           <div>
-            <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-3">Efectos de lado</p>
+            <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted mb-3">Efectos por bando</p>
             <div className="flex gap-6">
-              <SidePanel title="Mi lado" side={local.mySide} onChange={s => setLocal({ ...local, mySide: s })} />
+              <SidePanel title="Mi lado"     conditions={local} side="yourSide"     onChange={setLocal} />
               <div className="w-px bg-surface-border shrink-0" />
-              <SidePanel title="Lado rival" side={local.rivalSide} onChange={s => setLocal({ ...local, rivalSide: s })} />
+              <SidePanel title="Lado rival"  conditions={local} side="opponentSide" onChange={setLocal} />
             </div>
           </div>
         </div>
@@ -493,16 +490,19 @@ function BattleConditionsModal({ field, onChange, onClose }: {
   )
 }
 
-// ── Field conditions summary badge ────────────────────────────────────────────
+// ─── Field summary badge ──────────────────────────────────────────────────────
 
-function FieldSummary({ field }: { field: FieldState }) {
+function FieldSummary({ conditions }: { conditions: TaBattleConditions }) {
   const tags: string[] = []
-  if (field.weather !== 'none') tags.push({ rain: '🌧', sun: '☀️', sand: '🌪', snow: '❄️' }[field.weather] ?? field.weather)
-  if (field.terrain !== 'none') tags.push({ electric: '⚡', grassy: '🌿', misty: '🌫', psychic: '🔮' }[field.terrain] ?? field.terrain)
-  if (field.roomEffect !== 'none') tags.push({ 'trick-room': 'TR', 'magic-room': 'MR', 'wonder-room': 'WR' }[field.roomEffect] ?? '')
-  if (field.mySide.tailwind || field.rivalSide.tailwind) tags.push('💨 Tailwind')
-  if (field.mySide.reflect || field.rivalSide.reflect) tags.push('🛡 Reflect')
-  if (field.mySide.stealthRock || field.rivalSide.stealthRock) tags.push('🪨 Roca')
+  const W: Record<TaWeather, string> = { none: '', rain: '🌧', sun: '☀️', sand: '🌪', snow: '❄️', hail: '🧊' }
+  const F: Record<TaField, string> = { none: '', electric: '⚡', grassy: '🌿', misty: '🌫', psychic: '🔮' }
+  const R: Record<TaRoom, string> = { none: '', trick: 'TR', magic: 'MR', wonder: 'WR' }
+  if (conditions.weather !== 'none') tags.push(W[conditions.weather])
+  if (conditions.field   !== 'none') tags.push(F[conditions.field])
+  if (conditions.room    !== 'none') tags.push(R[conditions.room])
+  if (conditions.sideEffects.yourSide.tailwind || conditions.sideEffects.opponentSide.tailwind) tags.push('💨 Tailwind')
+  if (conditions.sideEffects.yourSide.reflect  || conditions.sideEffects.opponentSide.reflect)  tags.push('🛡 Reflect')
+  if (conditions.entryHazards.yourSide.stealthrock || conditions.entryHazards.opponentSide.stealthrock) tags.push('🪨 Roca')
   if (!tags.length) return null
   return (
     <div className="flex flex-wrap gap-1 justify-center">
@@ -513,247 +513,359 @@ function FieldSummary({ field }: { field: FieldState }) {
   )
 }
 
-// ── Prompt builder ────────────────────────────────────────────────────────────
+// ─── Combo card ───────────────────────────────────────────────────────────────
 
-function buildPokemonBlock(state: SlotState, team: TeamSlot[], pokeData: any): string {
-  if (state.teamIndex === null) return '  (sin seleccionar)'
-  const slot = team[state.teamIndex]
-  if (!slot?.pokemonId) return '  (slot vacío)'
+const RANK_COLORS = ['#FFD700', '#C0C0C0', '#CD7F32']
+const RANK_LABELS = ['1°', '2°', '3°']
 
-  const evs = slot.evs ?? { hp: 0, attack: 0, defense: 0, 'special-attack': 0, 'special-defense': 0, speed: 0 }
-  const nature = slot.nature || 'hardy'
-
-  const STATS = [
-    { key: 'atkStage' as const, stat: 'attack', label: 'Atq' },
-    { key: 'defStage' as const, stat: 'defense', label: 'Def' },
-    { key: 'spatkStage' as const, stat: 'special-attack', label: 'AtE' },
-    { key: 'spdefStage' as const, stat: 'special-defense', label: 'DeE' },
-    { key: 'spdStage' as const, stat: 'speed', label: 'Vel' },
-  ]
-
-  const statsLine = STATS.map(({ key, stat, label }) => {
-    const base = pokeData?.stats?.find((s: any) => s.stat.name === stat)?.base_stat ?? 0
-    const ev = evs[stat as keyof typeof evs] ?? 0
-    const final = champStat(base, ev, natureMod(nature, stat), false)
-    const withStage = Math.floor(final * stageMult(state[key]))
-    return `${label}:${withStage}${state[key] !== 0 ? `(${stageLabel(state[key])})` : ''}`
-  }).join(' ')
-
-  const extraStages: string[] = []
-  if (state.accStage !== 0) extraStages.push(`Precisión${stageLabel(state.accStage)}`)
-  if (state.evaStage !== 0) extraStages.push(`Evasión${stageLabel(state.evaStage)}`)
-
-  const types = pokeData?.types?.map((t: any) => t.type.name).join('/') ?? '?'
-  const item = slot.item ? (VGC_ITEMS.find(i => i.slug === slot.item)?.name ?? formatPokemonName(slot.item)) : 'Sin objeto'
-  const ability = slot.ability ? formatPokemonName(slot.ability) : 'Sin habilidad'
-  const moves = slot.moves.filter(Boolean).map(formatPokemonName).join(', ') || 'Sin movimientos'
-  const tera = slot.teraType ? ` | Tera: ${slot.teraType}` : ''
-  const hpBar = state.hpPercent <= 25 ? '🔴' : state.hpPercent <= 50 ? '🟡' : '🟢'
-  const volLabels = state.volatileStatuses.map(k => VOLATILE_STATUSES.find(v => v.key === k)?.label ?? k)
-
-  return [
-    `  ${formatPokemonName(slot.pokemonName ?? '?')} [${types}] ${hpBar} ${state.hpPercent}% HP`,
-    `  Estado: ${STATUS_LABELS[state.status]}${volLabels.length ? ` | Volátiles: ${volLabels.join(', ')}` : ''} | Hab: ${ability} | Obj: ${item}${tera}`,
-    `  Stats activos: ${statsLine}${extraStages.length ? ` | ${extraStages.join(', ')}` : ''}`,
-    `  Movimientos: ${moves}`,
-  ].join('\n')
+/** Trainer Academy: `winRate ?? 100 * score` en la tarjeta de combo. */
+function comboDisplayWinRate(c: RankedCombination): number {
+  if (typeof c.winRate === 'number') return c.winRate
+  if (c.score != null) return 100 * c.score
+  return 0
 }
 
-function buildSideText(side: SideConditions, label: string): string {
-  const effects: string[] = []
-  if (side.tailwind) effects.push(`Tailwind (${side.tailwindTurns}t)`)
-  if (side.reflect) effects.push(`Reflect (${side.reflectTurns}t)`)
-  if (side.lightScreen) effects.push(`Light Screen (${side.lightScreenTurns}t)`)
-  if (side.auroraVeil) effects.push(`Aurora Veil (${side.auroraVeilTurns}t)`)
-  if (side.spikes > 0) effects.push(`Púas ×${side.spikes}`)
-  if (side.toxicSpikes > 0) effects.push(`Púas Tóxicas ×${side.toxicSpikes}`)
-  if (side.stealthRock) effects.push('Roca Afilada')
-  if (side.stickyWeb) effects.push('Red Viscosa')
-  return effects.length ? `${label}: ${effects.join(', ')}` : ''
+function ComboCard({ combo, rank, baseline }: { combo: RankedCombination; rank: number; baseline: number }) {
+  const [open, setOpen] = useState(false)
+  const color = RANK_COLORS[rank] ?? 'rgba(255,255,255,0.3)'
+  const isTop = rank === 0
+  const wr = comboDisplayWinRate(combo)
+  const deltaPct = combo.delta * 100
+  const deltaColor = deltaPct > 0 ? '#4ade80' : deltaPct < 0 ? '#f87171' : '#888'
+
+  return (
+    <div onClick={() => setOpen(o => !o)}
+      className="rounded-xl overflow-hidden cursor-pointer transition-colors"
+      style={{
+        border: isTop ? `2px solid ${color}` : '1px solid rgba(255,255,255,0.1)',
+        backgroundColor: isTop ? 'rgba(255,255,255,0.06)' : 'rgba(255,255,255,0.03)',
+      }}>
+      <div className="flex items-center gap-3 p-3 flex-wrap">
+        <span className="font-bold text-xs w-10 text-center shrink-0" style={{ color }}>
+          {RANK_LABELS[rank] ?? `#${rank + 1}`}
+        </span>
+        <div className="flex-1 min-w-0 space-y-0.5">
+          <p className="text-sm text-text-primary leading-tight">
+            <span className="text-text-muted">{combo.pokemon1}:</span> {combo.move1}
+            {combo.target1 && !combo.target1.includes('&') && (
+              <span className="text-text-muted"> → {combo.target1}</span>
+            )}
+          </p>
+          {combo.move2 && combo.move2 !== 'Pass' && (
+            <p className="text-sm text-text-primary leading-tight">
+              <span className="text-text-muted">{combo.pokemon2}:</span> {combo.move2}
+              {combo.target2 && !combo.target2.includes('&') && (
+                <span className="text-text-muted"> → {combo.target2}</span>
+              )}
+            </p>
+          )}
+        </div>
+        <div className="text-right shrink-0">
+          <p className="text-base font-bold" style={{ color: isTop ? color : '#fff' }}>{wr.toFixed(0)}%</p>
+          <p className="text-[10px] font-mono" style={{ color: deltaColor }}>
+            {deltaPct > 0 ? '+' : ''}{deltaPct.toFixed(1)}%
+          </p>
+        </div>
+      </div>
+      {open && combo.generatedReasons.length > 0 && (
+        <div className="px-3 pb-3 pt-0 border-t border-white/5 space-y-1">
+          {combo.generatedReasons.map((r, i) => (
+            <p key={i} className="text-[11px] text-text-secondary leading-relaxed">• {r}</p>
+          ))}
+          {combo.games > 0 && (
+            <p className="text-[10px] text-text-muted pt-1">
+              Basado en {combo.games} game{combo.games === 1 ? '' : 's'} similar{combo.games === 1 ? '' : 'es'} ({combo.wins} victoria{combo.wins === 1 ? '' : 's'}). Baseline {baseline.toFixed(1)}%.
+            </p>
+          )}
+        </div>
+      )}
+    </div>
+  )
 }
 
-function buildPrompt(
-  my1: SlotState, my2: SlotState, riv1: SlotState, riv2: SlotState,
-  team: TeamSlot[], rivalTeam: TeamSlot[],
-  myD1: any, myD2: any, rivD1: any, rivD2: any,
-  field: FieldState,
-): string {
-  const activeMyIdx = new Set([my1.teamIndex, my2.teamIndex].filter(i => i !== null))
-  const activeRivIdx = new Set([riv1.teamIndex, riv2.teamIndex].filter(i => i !== null))
-  const myBench = team.filter((s, i) => s.pokemonId && !activeMyIdx.has(i)).map(s => formatPokemonName(s.pokemonName ?? '')).join(', ') || '(ninguno)'
-  const rivBench = rivalTeam.filter((s, i) => s.pokemonId && !activeRivIdx.has(i)).map(s => formatPokemonName(s.pokemonName ?? '')).join(', ') || '(ninguno)'
+// ─── Results panel ────────────────────────────────────────────────────────────
 
-  const WEATHER_LABELS: Record<string, string> = { none: 'Despejado', rain: 'Lluvia', sun: 'Sol intenso', sand: 'Tormenta de arena', snow: 'Nevada' }
-  const TERRAIN_LABELS: Record<string, string> = { none: 'Ninguno', electric: 'Terreno eléctrico', grassy: 'Terreno herboso', misty: 'Terreno brumoso', psychic: 'Terreno psíquico' }
-  const ROOM_LABELS: Record<string, string> = { none: 'Ninguna', 'trick-room': 'Sala Trucos (velocidad invertida)', 'magic-room': 'Sala Mágica (objetos inactivos)', 'wonder-room': 'Sala Extraña (Def/DeE intercambiadas)' }
-
-  const fieldLines: string[] = [
-    `- Clima: ${WEATHER_LABELS[field.weather]}${field.weather !== 'none' && field.weatherTurns > 0 ? ` (${field.weatherTurns} turnos)` : ''}`,
-    `- Terreno: ${TERRAIN_LABELS[field.terrain]}${field.terrain !== 'none' && field.terrainTurns > 0 ? ` (${field.terrainTurns} turnos)` : ''}`,
-    `- Sala: ${ROOM_LABELS[field.roomEffect]}${field.roomEffect !== 'none' && field.roomTurns > 0 ? ` (${field.roomTurns} turnos)` : ''}`,
-  ]
-  const myEffect = buildSideText(field.mySide, 'Mi lado')
-  const rivEffect = buildSideText(field.rivalSide, 'Lado rival')
-  if (myEffect) fieldLines.push(`- ${myEffect}`)
-  if (rivEffect) fieldLines.push(`- ${rivEffect}`)
-
-  return `Sos un consejero experto en Pokémon VGC doubles (2v2) del juego Pokémon Champions.
-
-Analizá el turno actual y respondé EXACTAMENTE en este formato (en español):
-
-PROBABILIDAD DE GANAR: X% — [1 frase explicando por qué]
-
-POKÉMON 1 — [nombre]:
-• Acción recomendada: [movimiento concreto o "Cambiar por [nombre]"]
-• Razón: [1-2 frases tácticas]
-
-POKÉMON 2 — [nombre]:
-• Acción recomendada: [movimiento concreto o "Cambiar por [nombre]"]
-• Razón: [1-2 frases tácticas]
-
-AMENAZA CLAVE: [el mayor peligro del rival este turno y cómo mitigarlo]
-
----
-ESTADO DEL TURNO:
-
-MIS POKÉMON EN CAMPO:
-[1]
-${buildPokemonBlock(my1, team, myD1)}
-[2]
-${buildPokemonBlock(my2, team, myD2)}
-
-POKÉMON RIVAL EN CAMPO:
-[1]
-${buildPokemonBlock(riv1, rivalTeam, rivD1)}
-[2]
-${buildPokemonBlock(riv2, rivalTeam, rivD2)}
-
-MI BANCA: ${myBench}
-BANCA RIVAL: ${rivBench}
-
-CAMPO:
-${fieldLines.join('\n')}`
+function slotStateLite(s: SlotState): SlotStateLite {
+  return { hpPercent: s.hpPercent, stages: s.stages, volatileStatuses: s.volatileStatuses }
 }
 
-// ── Advice display ────────────────────────────────────────────────────────────
+function ResultsPanel({
+  result,
+  adviceSource,
+  groqConfigured,
+}: {
+  result: TaAnalyzeResponse
+  adviceSource: 'ta' | 'groq' | null
+  groqConfigured: boolean
+}) {
+  const data = result.data ?? {}
+  const matching = result.matchingScenarios ?? 0
+  /** Igual que rankCombinations / TA (`data.winRate ?? 50`). */
+  const baseline = data.winRate ?? 50
+  const isMl = data.mlPowered === true
+  const isGroq = adviceSource === 'groq'
+  const evaluation = isMl ? (data.evaluation ?? 0) * 100 : baseline
+  const evalColor = evaluation > 60 ? '#4ade80' : evaluation < 40 ? '#f87171' : '#fbbf24'
+  const ranked = useMemo(() => rankCombinations(result, 5), [result])
 
-function AdvicePanel({ advice }: { advice: string }) {
-  const lines = advice.split('\n').map(l => l.trim()).filter(Boolean)
-
-  const sections: { header: string; lines: string[] }[] = []
-  let current: { header: string; lines: string[] } | null = null
-
-  for (const line of lines) {
-    if (line.startsWith('PROBABILIDAD') || line.startsWith('POKÉMON') || line.startsWith('AMENAZA')) {
-      if (current) sections.push(current)
-      current = { header: line, lines: [] }
-    } else if (current) {
-      current.lines.push(line)
-    }
-  }
-  if (current) sections.push(current)
-
-  if (!sections.length) {
+  /**
+   * TA sólo muestra el estado vacío cuando el motor estadístico no matchea.
+   * Con ML pueden llegar `evaluation` + `combinations` con matchingScenarios === 0.
+   */
+  if (!isMl && matching === 0) {
     return (
-      <div className="bg-bg-card border border-surface-border rounded-xl p-4">
-        <p className="text-sm text-text-primary leading-relaxed whitespace-pre-wrap">{advice}</p>
+      <div className="bg-bg-card border border-surface-border rounded-xl p-5 text-center space-y-3">
+        <p className="text-2xl">📭</p>
+        <p className="text-sm font-semibold text-text-primary">Sin escenarios en el motor estadístico</p>
+        <p className="text-xs text-text-muted">
+          {result.message ?? 'No matching battle scenarios found with these Pokémon.'}
+        </p>
+        <div className="text-[10px] text-text-muted/80 text-left space-y-1.5 max-w-md mx-auto border border-white/5 rounded-lg p-3 bg-black/20">
+          <p className="font-semibold text-text-secondary">Por qué pasa</p>
+          <ul className="list-disc pl-4 space-y-1">
+            <li>
+              La base de réplicas de Trainer Academy es sobre todo <strong>VGC mainline</strong> (Reg G/H/I, Worlds 2025). En <strong>Reg. Champions M-A</strong> casi no hay partidas indexadas: el cuarto de campo casi nunca matchea.
+            </li>
+            <li>
+              ProDex ya reintenta con el <strong>motor ML de TA</strong> y hace fallback al estadístico si falla. Si todo viene vacío, sigue el intento con <strong>Groq</strong> si configuraste la API key arriba.
+            </li>
+            <li>
+              Sin clave Groq, podés desactivar &quot;stages como filtro estricto&quot; o probar Pokémon muy usados en VGC reciente solo para comprobar TA.
+            </li>
+          </ul>
+        </div>
+        {!groqConfigured && (
+          <p className="text-[10px] text-amber-400/90">
+            Agregá una API key de Groq en la barra superior para obtener recomendaciones con el mismo criterio que Turn Assistant cuando TA no tenga datos.
+          </p>
+        )}
       </div>
     )
   }
 
   return (
-    <div className="space-y-3">
-      {sections.map((s, i) => {
-        const isProb = s.header.startsWith('PROBABILIDAD')
-        const isPoke = s.header.startsWith('POKÉMON')
-        const isThreat = s.header.startsWith('AMENAZA')
-        const accentColor = isProb ? '#4ade80' : isPoke ? '#7c6aff' : '#f87171'
-        return (
-          <div key={i} className="bg-bg-card border rounded-xl p-4 space-y-2"
-            style={{ borderColor: `${accentColor}40` }}>
-            <p className="text-xs font-bold" style={{ color: accentColor }}>{s.header}</p>
-            {s.lines.map((l, j) => (
-              <p key={j} className="text-sm text-text-primary leading-relaxed">{l}</p>
+    <div className="space-y-4">
+      {isGroq && (
+        <div className="rounded-lg border border-violet-500/35 bg-violet-500/10 px-3 py-2 text-[11px] text-violet-200/95">
+          <strong className="text-violet-100">IA Groq</strong> — mismo objetivo que Turn Academy: ordenar <em>pares de jugadas</em> por mejora estimada de probabilidad de victoria (delta). No utiliza réplicas ni modelos de traineracademy.xyz.
+        </div>
+      )}
+      {(isMl || matching > 0) && (
+      <div className="bg-bg-card border border-surface-border rounded-xl p-4 space-y-2">
+        <div className="flex items-center justify-between">
+          <p className="text-xs text-text-muted">
+            {isGroq ? 'Probabilidad estimada (IA)' : isMl ? 'Tu probabilidad de victoria' : 'Win-rate empírico'}
+          </p>
+          <div className="flex items-center gap-2">
+            <p className="text-lg font-bold" style={{ color: evalColor }}>{evaluation.toFixed(1)}%</p>
+            {isMl && data.confidence != null && (
+              <span
+                title={`Confianza del modelo: ${(data.confidence * 100).toFixed(0)}%`}
+                className="text-[9px] px-1.5 py-0.5 rounded font-bold"
+                style={{
+                  backgroundColor: data.confidence > 0.6 ? '#2e7d32' : data.confidence > 0.35 ? '#e65100' : '#b71c1c',
+                  color: 'white',
+                }}>
+                {(data.confidence * 100).toFixed(0)}% conf.
+              </span>
+            )}
+          </div>
+        </div>
+        <div className="h-2 rounded-full bg-white/10 overflow-hidden">
+          <div className="h-full rounded-full transition-all" style={{ width: `${Math.min(100, evaluation)}%`, backgroundColor: evalColor }} />
+        </div>
+        <p className="text-[11px] text-text-muted">
+          {!isMl && matching > 0 && (
+            <>
+              Basado en <span className="text-text-primary font-semibold">{matching}</span> escenari{matching === 1 ? 'o' : 'os'} similar{matching === 1 ? '' : 'es'}, tu win-rate aproximado es <span className="text-text-primary font-semibold">{baseline.toFixed(1)}%</span>.
+            </>
+          )}
+          {isMl && matching > 0 && (
+            <>
+              Basado en <span className="text-text-primary font-semibold">{matching}</span> escenari{matching === 1 ? 'o' : 'os'} similar{matching === 1 ? '' : 'es'} en la base de Trainer Academy.
+            </>
+          )}
+          {isMl && matching === 0 && (
+            <span>
+              {isGroq
+                ? 'Generado con modelo de lenguaje; revisá la amenaza indicada por TA en el mensaje si aplica.'
+                : 'Predicción del modelo ML (sin escenarios históricos coincidentes para este estado).'}
+            </span>
+          )}
+          {isMl && data.modelType ? ` · ${data.modelType}` : ''}
+          {isMl && data.inferenceTimeMs != null ? ` · ${data.inferenceTimeMs}ms` : ''}
+        </p>
+      </div>
+      )}
+
+      {ranked.length > 0 ? (
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-bold uppercase tracking-widest text-text-muted">Mejores combinaciones</p>
+            <p className="text-[10px] text-text-muted">{ranked.length} total · click para detalles</p>
+          </div>
+          <div className="space-y-2">
+            {ranked.map((c, i) => (
+              <ComboCard key={i} combo={c} rank={i} baseline={baseline} />
             ))}
           </div>
-        )
-      })}
+        </div>
+      ) : (
+        <div className="text-center text-text-muted text-xs py-4">No se encontraron combinaciones rankeables.</div>
+      )}
+
+      {isGroq && result.message && (
+        <div className="rounded-lg border border-white/10 bg-white/[0.03] px-3 py-2.5">
+          <p className="text-[10px] font-bold uppercase tracking-wide text-text-muted mb-1">Amenaza clave</p>
+          <p className="text-sm text-text-secondary leading-snug">{result.message}</p>
+        </div>
+      )}
     </div>
   )
 }
 
-// ── Main page ─────────────────────────────────────────────────────────────────
+// ─── Main page ────────────────────────────────────────────────────────────────
 
 export function BattleAdvisor() {
-  const { team, rivalTeam } = useAppStore()
+  const { team, rivalTeam, selectedRegulationId } = useAppStore()
 
   const [my1, setMy1] = useState<SlotState>(emptySlotState())
   const [my2, setMy2] = useState<SlotState>(emptySlotState())
   const [riv1, setRiv1] = useState<SlotState>(emptySlotState())
   const [riv2, setRiv2] = useState<SlotState>(emptySlotState())
-  const [field, setField] = useState<FieldState>(defaultField())
+
+  const [conditions, setConditions] = useState<TaBattleConditions>(DEFAULT_BATTLE_CONDITIONS)
   const [showConditions, setShowConditions] = useState(false)
-  const [advice, setAdvice] = useState('')
+  const [useMl, setUseMl] = useState(true)
+  const [result, setResult] = useState<TaAnalyzeResponse | null>(null)
+  const [adviceSource, setAdviceSource] = useState<'ta' | 'groq' | null>(null)
+  const [groqKeyInput, setGroqKeyInput] = useState(
+    () => (typeof localStorage !== 'undefined' ? localStorage.getItem(GROQ_API_KEY_STORAGE) ?? '' : ''),
+  )
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
-  const [apiKey, setApiKey] = useState(() => localStorage.getItem('anthropic-api-key') ?? '')
-  const [showKey, setShowKey] = useState(false)
 
-  const mySlot1 = my1.teamIndex !== null ? team[my1.teamIndex] : null
-  const mySlot2 = my2.teamIndex !== null ? team[my2.teamIndex] : null
-  const rivSlot1 = riv1.teamIndex !== null ? rivalTeam[riv1.teamIndex] : null
-  const rivSlot2 = riv2.teamIndex !== null ? rivalTeam[riv2.teamIndex] : null
+  function persistGroqKey() {
+    const t = groqKeyInput.trim()
+    if (t) localStorage.setItem(GROQ_API_KEY_STORAGE, t)
+    else localStorage.removeItem(GROQ_API_KEY_STORAGE)
+  }
 
-  const myQ1 = useQuery({ queryKey: ['pokemon', mySlot1?.pokemonId ?? 0], queryFn: () => fetchPokemon(mySlot1!.pokemonId!), staleTime: Infinity, enabled: !!mySlot1?.pokemonId })
-  const myQ2 = useQuery({ queryKey: ['pokemon', mySlot2?.pokemonId ?? 0], queryFn: () => fetchPokemon(mySlot2!.pokemonId!), staleTime: Infinity, enabled: !!mySlot2?.pokemonId })
-  const rivQ1 = useQuery({ queryKey: ['pokemon', rivSlot1?.pokemonId ?? 0], queryFn: () => fetchPokemon(rivSlot1!.pokemonId!), staleTime: Infinity, enabled: !!rivSlot1?.pokemonId })
-  const rivQ2 = useQuery({ queryKey: ['pokemon', rivSlot2?.pokemonId ?? 0], queryFn: () => fetchPokemon(rivSlot2!.pokemonId!), staleTime: Infinity, enabled: !!rivSlot2?.pokemonId })
+  const slotPokemon = (s: SlotState, t: TeamSlot[]) => s.teamIndex !== null ? t[s.teamIndex] : null
+  const mySlot1  = slotPokemon(my1, team)
+  const mySlot2  = slotPokemon(my2, team)
+  const rivSlot1 = slotPokemon(riv1, rivalTeam)
+  const rivSlot2 = slotPokemon(riv2, rivalTeam)
 
-  const hasMyPoke = my1.teamIndex !== null || my2.teamIndex !== null
-  const hasRivPoke = riv1.teamIndex !== null || riv2.teamIndex !== null
-  const canAnalyze = hasMyPoke && hasRivPoke
+  const hasMy  = !!(mySlot1?.pokemonId  || mySlot2?.pokemonId)
+  const hasRiv = !!(rivSlot1?.pokemonId || rivSlot2?.pokemonId)
+  const canAnalyze = hasMy && hasRiv
 
-  const fieldActive = field.weather !== 'none' || field.terrain !== 'none' || field.roomEffect !== 'none'
-    || field.mySide.tailwind || field.mySide.reflect || field.mySide.lightScreen || field.mySide.auroraVeil
-    || field.mySide.stealthRock || field.mySide.stickyWeb || field.mySide.spikes > 0 || field.mySide.toxicSpikes > 0
-    || field.rivalSide.tailwind || field.rivalSide.reflect || field.rivalSide.lightScreen || field.rivalSide.auroraVeil
-    || field.rivalSide.stealthRock || field.rivalSide.stickyWeb || field.rivalSide.spikes > 0 || field.rivalSide.toxicSpikes > 0
+  const fieldActive = useMemo(() => {
+    const c = conditions
+    return c.weather !== 'none' || c.field !== 'none' || c.room !== 'none'
+      || Object.values(c.sideEffects.yourSide).some(Boolean)
+      || Object.values(c.sideEffects.opponentSide).some(Boolean)
+      || Object.keys(c.entryHazards.yourSide).length > 0
+      || Object.keys(c.entryHazards.opponentSide).length > 0
+  }, [conditions])
 
   function resetAll() {
     setMy1(emptySlotState()); setMy2(emptySlotState())
     setRiv1(emptySlotState()); setRiv2(emptySlotState())
-    setField(defaultField()); setAdvice(''); setError('')
+    setConditions(DEFAULT_BATTLE_CONDITIONS)
+    setResult(null); setError(''); setAdviceSource(null)
+  }
+
+  function buildSlotInput(s: SlotState, t: TeamSlot[]): TaPokemonInput | null {
+    const sl = slotPokemon(s, t)
+    if (!sl?.pokemonName) return null
+    return buildTaPokemonInput(sl.pokemonName, {
+      volatileStatuses: s.volatileStatuses,
+      stats: { ...EMPTY_STATS, hp: s.hpPercent, ...s.stages },
+      filterStats: s.filterStats,
+    })
+  }
+
+  function isEmptyStatisticalResponse(resp: TaAnalyzeResponse): boolean {
+    const d = resp.data ?? {}
+    if (d.mlPowered === true) return false
+    if ((resp.matchingScenarios ?? 0) > 0) return false
+    const hasCombos =
+      (d.topCombinations?.length ?? 0) > 0 || (d.combinations?.length ?? 0) > 0
+    return !hasCombos
   }
 
   async function analyze() {
-    if (!apiKey.trim()) { setError('Ingresá tu API key de Anthropic.'); setShowKey(true); return }
-    setLoading(true); setError(''); setAdvice('')
-
-    const prompt = buildPrompt(my1, my2, riv1, riv2, team, rivalTeam, myQ1.data, myQ2.data, rivQ1.data, rivQ2.data, field)
-
+    setLoading(true); setError(''); setResult(null); setAdviceSource(null)
     try {
-      const res = await fetch('https://api.anthropic.com/v1/messages', {
-        method: 'POST',
-        headers: {
-          'content-type': 'application/json',
-          'x-api-key': apiKey.trim(),
-          'anthropic-version': '2023-06-01',
-          'anthropic-dangerous-direct-browser-access': 'true',
-        },
-        body: JSON.stringify({
-          model: 'claude-sonnet-4-6',
-          max_tokens: 1024,
-          messages: [{ role: 'user', content: prompt }],
-        }),
-      })
-      if (!res.ok) {
-        const err = await res.json().catch(() => ({}))
-        throw new Error(err?.error?.message ?? `Error ${res.status}`)
+      // Validación: si los 6 del equipo están armados, los activos deben pertenecer
+      const fullMy  = team.filter(s => s.pokemonId).length === 6
+      const fullRiv = rivalTeam.filter(s => s.pokemonId).length === 6
+
+      const tl = buildSlotInput(my1, team)
+      const tr = buildSlotInput(my2, team)
+      const bl = buildSlotInput(riv1, rivalTeam)
+      const br = buildSlotInput(riv2, rivalTeam)
+
+      if (!tl && !tr) throw new Error('Seleccioná al menos 1 Pokémon en tu equipo.')
+      if (!bl && !br) throw new Error('Seleccioná al menos 1 Pokémon rival.')
+
+      // Marcar como "revelados" a los activos para que TA los considere ya
+      // vistos en la batalla.
+      const activeMyNames = [tl?.name, tr?.name].filter((n): n is string => !!n)
+      const activeRivNames = [bl?.name, br?.name].filter((n): n is string => !!n)
+
+      const yourTeam     = fullMy  ? buildTaTeam(team,      { revealedNames: activeMyNames })  : []
+      const opponentTeam = fullRiv ? buildTaTeam(rivalTeam, { revealedNames: activeRivNames }) : []
+
+      const payload = {
+        pokemonData: { topLeft: tl, topRight: tr, bottomLeft: bl, bottomRight: br },
+        battleConditions: conditions,
+        yourTeam, opponentTeam,
       }
-      const data = await res.json()
-      setAdvice(data.content?.[0]?.text ?? '(sin respuesta)')
+      let resp = await analyzeTurn(payload, useMl)
+      /**
+       * Reg. Champions / cuartetos raros: el motor estadístico a menudo devuelve 0
+       * escenarios. Trainer Academy en web suele usar ML por defecto; si el usuario
+       * desactivó ML o el main hizo fallback 503→estadístico, reintentamos una vez
+       * con el endpoint ML.
+       */
+      if (isEmptyStatisticalResponse(resp)) {
+        const mlResp = await analyzeTurn(payload, true)
+        if (!isEmptyStatisticalResponse(mlResp) || (mlResp.data?.mlPowered === true)) {
+          resp = mlResp
+        }
+      }
+
+      if (!isEmptyStatisticalResponse(resp)) {
+        setResult(resp)
+        setAdviceSource('ta')
+        return
+      }
+
+      const groqKey = groqKeyInput.trim() || (typeof localStorage !== 'undefined' ? localStorage.getItem(GROQ_API_KEY_STORAGE)?.trim() : '') || ''
+      if (groqKey) {
+        const reg = REGULATIONS.find(r => r.id === selectedRegulationId) ?? REGULATIONS[0]
+        const regulationLabel = reg ? `${reg.name} (${reg.shortName})` : selectedRegulationId
+        const userJson = buildGroqBattleUserJson({
+          regulationLabel,
+          battleConditions: conditions,
+          yourTeam: team,
+          rivalTeam,
+          yourActiveIndices: [my1.teamIndex, my2.teamIndex],
+          rivalActiveIndices: [riv1.teamIndex, riv2.teamIndex],
+          yourSlotStates: [slotStateLite(my1), slotStateLite(my2)],
+          rivalSlotStates: [slotStateLite(riv1), slotStateLite(riv2)],
+        })
+        const { response: groqResp } = await runGroqTurnAdvisor(groqKey, userJson)
+        setResult(groqResp)
+        setAdviceSource('groq')
+      } else {
+        setResult(resp)
+      }
     } catch (e: any) {
-      setError(e.message ?? 'Error desconocido')
+      setError(e?.message ?? 'Error desconocido al analizar el turno.')
     } finally {
       setLoading(false)
     }
@@ -762,37 +874,48 @@ export function BattleAdvisor() {
   return (
     <div className="flex flex-col h-full overflow-hidden">
 
-      {/* Header */}
-      <div className="flex items-center justify-between px-4 py-3 border-b border-surface-border shrink-0">
-        <div>
-          <h2 className="text-base font-bold text-text-primary">Asistente de turno</h2>
-          <p className="text-xs text-text-muted">Consejero VGC doubles con IA · Seleccioná los 4 Pokémon activos</p>
+      <div className="px-4 py-3 border-b border-surface-border shrink-0 space-y-2">
+        <div className="flex items-start justify-between gap-3 flex-wrap">
+          <div>
+            <h2 className="text-base font-bold text-text-primary">Turn Assistant</h2>
+            <p className="text-xs text-text-muted">
+              Trainer Academy + fallback <span className="text-violet-300/90">Groq</span> (mismo criterio de elección)
+            </p>
+          </div>
+          <label
+            className="flex items-center gap-2 cursor-pointer select-none text-[10px] text-text-muted max-w-[220px] text-right"
+            title="Igual que traineracademy.xyz: intenta el endpoint ML primero; si responde 503, el proceso principal hace fallback al motor estadístico.">
+            <input type="checkbox" checked={useMl} onChange={e => setUseMl(e.target.checked)} className="accent-accent" />
+            Motor ML TA (por defecto)
+          </label>
         </div>
-        <button onClick={() => setShowKey(v => !v)}
-          className={`text-xs px-3 py-1.5 rounded-lg border transition-colors ${showKey ? 'bg-accent/20 border-accent/40 text-accent' : 'border-surface-border text-text-secondary hover:text-text-primary'}`}>
-          🔑 API Key
-        </button>
-      </div>
-
-      {/* API key bar */}
-      {showKey && (
-        <div className="px-4 py-2 border-b border-surface-border bg-surface-DEFAULT/40 shrink-0">
-          <div className="flex items-center gap-2 max-w-lg">
-            <span className="text-[10px] text-text-muted shrink-0">Anthropic API Key</span>
-            <input type="password" value={apiKey}
-              onChange={e => { setApiKey(e.target.value); localStorage.setItem('anthropic-api-key', e.target.value) }}
-              placeholder="sk-ant-..."
-              className="flex-1 bg-bg-card border border-surface-border rounded-lg px-3 py-1 text-xs font-mono text-text-primary placeholder-text-muted focus:outline-none focus:border-accent/50"
+        <div className="flex flex-col sm:flex-row sm:items-end gap-2 max-w-2xl">
+          <div className="flex-1 min-w-0">
+            <label className="text-[9px] text-text-muted uppercase tracking-wide">Groq API key (si TA no tiene escenarios)</label>
+            <input
+              type="password"
+              autoComplete="off"
+              value={groqKeyInput}
+              onChange={e => setGroqKeyInput(e.target.value)}
+              onBlur={persistGroqKey}
+              placeholder="gsk_…"
+              className="mt-0.5 w-full bg-bg-card border border-surface-border rounded-lg px-2 py-1.5 text-xs text-text-primary focus:outline-none focus:border-violet-500/50 font-mono"
             />
           </div>
+          <a
+            href="https://console.groq.com/keys"
+            target="_blank"
+            rel="noreferrer"
+            className="text-[10px] text-violet-400 hover:underline whitespace-nowrap pb-1">
+            Obtener clave en Groq ↗
+          </a>
         </div>
-      )}
+      </div>
 
-      {/* Scrollable content */}
       <div className="flex-1 overflow-y-auto">
         <div className="max-w-3xl mx-auto px-4 py-5 space-y-5">
 
-          {/* My team */}
+          {/* Mi equipo */}
           <section className="space-y-3">
             <div className="flex items-center gap-2">
               <div className="w-2 h-2 rounded-full bg-accent shrink-0" />
@@ -817,14 +940,13 @@ export function BattleAdvisor() {
             </div>
           </section>
 
-          {/* Divider */}
           <div className="flex items-center gap-3">
             <div className="flex-1 h-px bg-surface-border" />
             <div className="w-8 h-8 rounded-full border-2 border-surface-border bg-bg-secondary flex items-center justify-center text-text-muted text-sm">⚔</div>
             <div className="flex-1 h-px bg-surface-border" />
           </div>
 
-          {/* Rival team */}
+          {/* Rival */}
           <section className="space-y-3">
             <div className="flex items-center gap-2">
               <div className="w-2 h-2 rounded-full bg-red-400 shrink-0" />
@@ -849,9 +971,8 @@ export function BattleAdvisor() {
             </div>
           </section>
 
-          {/* Field summary + action buttons */}
           <div className="flex flex-col items-center gap-3">
-            <FieldSummary field={field} />
+            <FieldSummary conditions={conditions} />
             <div className="flex gap-3 flex-wrap justify-center">
               <button
                 onClick={() => setShowConditions(true)}
@@ -859,17 +980,15 @@ export function BattleAdvisor() {
                   fieldActive
                     ? 'bg-accent/20 border-accent/40 text-accent'
                     : 'border-surface-border text-text-secondary hover:text-text-primary hover:border-surface-hover'
-                }`}
-              >
+                }`}>
                 ⚙️ Condiciones de batalla{fieldActive ? ' ●' : ''}
               </button>
               <button
                 onClick={analyze}
                 disabled={loading || !canAnalyze}
-                className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-accent text-white font-bold text-sm hover:bg-accent/90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-glow"
-              >
+                className="flex items-center gap-2 px-6 py-2.5 rounded-xl bg-accent text-white font-bold text-sm hover:bg-accent/90 transition-colors disabled:opacity-40 disabled:cursor-not-allowed shadow-glow">
                 {loading
-                  ? <><span className="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin" /> Analizando...</>
+                  ? <><span className="w-4 h-4 rounded-full border-2 border-white border-t-transparent animate-spin" /> Analizando…</>
                   : '▶ Analizar turno'}
               </button>
               <button onClick={resetAll}
@@ -882,26 +1001,25 @@ export function BattleAdvisor() {
             )}
           </div>
 
-          {/* Error */}
           {error && (
             <div className="bg-red-500/10 border border-red-500/30 rounded-xl p-3">
               <p className="text-sm text-red-400">{error}</p>
             </div>
           )}
 
-          {/* Advice */}
-          {advice && (
-            <div className="space-y-2">
-              <p className="text-[10px] font-bold uppercase tracking-widest text-text-muted text-center">Análisis del turno</p>
-              <AdvicePanel advice={advice} />
-            </div>
+          {result && (
+            <ResultsPanel
+              result={result}
+              adviceSource={adviceSource}
+              groqConfigured={!!groqKeyInput.trim()}
+            />
           )}
 
-          {!advice && !loading && !error && (
+          {!result && !loading && !error && (
             <div className="flex flex-col items-center justify-center py-10 text-center text-text-muted space-y-2">
               <div className="text-4xl">⚔️</div>
               <p className="text-sm font-medium text-text-secondary">Configurá el campo y analizá el turno</p>
-              <p className="text-xs">Solo los 4 Pokémon activos son necesarios — items, naturaleza, EVs y condiciones mejoran el análisis</p>
+              <p className="text-xs">Solo los 4 Pokémon activos son obligatorios — items, naturaleza, EVs, equipo completo y condiciones de campo refinan el matching</p>
             </div>
           )}
 
@@ -909,11 +1027,10 @@ export function BattleAdvisor() {
         </div>
       </div>
 
-      {/* Battle Conditions Modal */}
       {showConditions && (
         <BattleConditionsModal
-          field={field}
-          onChange={setField}
+          conditions={conditions}
+          onChange={setConditions}
           onClose={() => setShowConditions(false)}
         />
       )}

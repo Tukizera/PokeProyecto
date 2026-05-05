@@ -6,6 +6,7 @@ import { REGULATIONS } from '@/data/regulations'
 import { fetchPokedex, fetchPokedexByIds, fetchPokemon, formatPokemonName, padId, getArtworkUrl } from '@/api/pokeapi'
 import { TypeBadge } from '@/components/ui/TypeBadge'
 import type { NationalDexEntry } from '@/types/pokemon'
+import { useUsageStats, usageMap } from '@/api/pokedb'
 
 function RegulationSelector() {
   const { selectedRegulationId, setRegulation } = useAppStore()
@@ -52,7 +53,9 @@ function RegulationSelector() {
   )
 }
 
-function PokemonCard({ entry, regulationBanned }: { entry: NationalDexEntry; regulationBanned: Set<string> }) {
+function PokemonCard({ entry, regulationBanned, usagePct }: {
+  entry: NationalDexEntry; regulationBanned: Set<string>; usagePct?: number
+}) {
   const navigate = useNavigate()
   const banned = regulationBanned.has(entry.name)
 
@@ -70,8 +73,16 @@ function PokemonCard({ entry, regulationBanned }: { entry: NationalDexEntry; reg
   return (
     <button
       onClick={() => navigate(`/pokemon/${entry.nationalId}`)}
-      className="bg-bg-card hover:bg-bg-hover border border-surface-border rounded-2xl p-3 flex flex-col items-center gap-1.5 transition-all hover:scale-[1.02] hover:shadow-card hover:border-accent/30 group animate-fade-in"
+      className="relative bg-bg-card hover:bg-bg-hover border border-surface-border rounded-2xl p-3 flex flex-col items-center gap-1.5 transition-all hover:scale-[1.02] hover:shadow-card hover:border-accent/30 group animate-fade-in"
     >
+      {usagePct !== undefined && usagePct > 0 && (
+        <span
+          className="absolute top-1.5 right-1.5 text-[9px] font-bold px-1.5 py-0.5 rounded-full leading-none"
+          style={{ backgroundColor: 'rgba(124,106,255,0.22)', color: '#a78bfa' }}
+        >
+          {usagePct.toFixed(0)}%
+        </span>
+      )}
       <div className="w-20 h-20 flex items-center justify-center">
         {isLoading ? (
           <div className="w-16 h-16 rounded-full bg-surface-DEFAULT animate-pulse" />
@@ -103,6 +114,8 @@ function PokemonCard({ entry, regulationBanned }: { entry: NationalDexEntry; reg
 export function Pokedex() {
   const { selectedRegulationId, searchQuery, setSearchQuery, selectedTypes } = useAppStore()
   const regulation = REGULATIONS.find(r => r.id === selectedRegulationId)!
+  const { data: usageStats = [] } = useUsageStats(selectedRegulationId)
+  const usageByName = useMemo(() => usageMap(usageStats), [usageStats])
 
   const { data: dexEntries = [], isLoading: loadingDex } = useQuery({
     queryKey: regulation.allowedNationalIds
@@ -192,7 +205,8 @@ export function Pokedex() {
         ) : (
           <div className="grid grid-cols-[repeat(auto-fill,minmax(120px,1fr))] gap-3">
             {filtered.map(entry => (
-              <PokemonCard key={entry.nationalId} entry={entry} regulationBanned={bannedSet} />
+              <PokemonCard key={entry.nationalId} entry={entry} regulationBanned={bannedSet}
+                usagePct={usageByName.get(entry.name)} />
             ))}
           </div>
         )}
